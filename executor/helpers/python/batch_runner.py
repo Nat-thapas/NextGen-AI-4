@@ -1,0 +1,263 @@
+"""Batch runner for medium-isolation sets.
+
+This script runs *inside* the isolate sandbox (copied in as ``runner.py``). It
+reads ``config.json``, forks one child process per case, applies per-case
+limits with ``setrlimit`` plus a CPU/wall-time watchdog, and writes an
+isolate-style metadata file for every case. The Go side then reads each case's
+output file and metadata file.
+
+Modes (``config["mode"]``):
+
+- ``stdio``: each child runs the submission as ``__main__`` with the case's
+  input file on stdin. stdout and stderr go to the case's output file.
+- ``unit``: each child runs ``pytest`` on one test function
+  (``submission_test.py::<name>``). Output goes to the case's output file.
+"""
+
+import json
+import os
+import resource
+import selectors
+import signal
+import sys
+import time
+import typing
+
+STATUS_POLL_TIMEOUT = 0.1  # seconds
+TIMEOUT_CHECK_INTERVAL = 0.1  # seconds
+
+# A child that fails to set itself up (e.g. can't redirect stdio) kills itself
+# with this signal, so the parent can report an internal error. A signal is
+# used instead of an exit code so that any exit code the program itself uses
+# (e.g. sys.exit(2), or pytest's collection-error code) is reported faithfully.
+SETUP_ERROR_SIGNAL = signal.SIGUSR2
+
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+
+class TimeLimit(typing.TypedDict):
+    real: float
+    wall: float
+
+
+class Limit(typing.TypedDict):
+    processes: int
+    time: TimeLimit
+    memory: int
+    output_size: int
+    open_files: int
+
+
+class Case(typing.TypedDict, total=False):
+    input: str  # stdio mode only
+    name: str  # unit mode only
+    output: str
+    metadata: str
+    limit: Limit
+
+
+class Config(typing.TypedDict):
+    mode: typing.Literal["stdio", "unit"]
+    submission: str
+    cases: list[Case]
+
+
+class Execution:
+    def __init__(self, idx: int, pid: int, start_time: float) -> None:
+        self.idx = idx
+        self.pid = pid
+        self.fd = -1
+        self.start_time = start_time
+
+
+def get_proc_time(pid: int) -> float:
+    """CPU time (user + system) of a running or zombie process, in seconds."""
+    with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+        raw = f.read()
+
+    # The process name (field 2) is in parentheses and may contain spaces or
+    # parentheses itself, so split on the *last* closing parenthesis.
+    # The remaining fields start at field 3 (state); utime and stime are
+    # fields 14 and 15.
+    fields = raw[raw.rindex(")") + 2 :].split()
+    utime = int(fields[11])
+    stime = int(fields[12])
+    return (utime + stime) / CLOCK_TICKS
+
+
+def write_metadata(
+    case: Case,
+    execution: Execution,
+    killed: bool,
+    exit_status: int,
+    resource_usage: resource.struct_rusage,
+) -> None:
+    exit_signal = os.WTERMSIG(exit_status) if os.WIFSIGNALED(exit_status) else 0
+    exit_code = os.WEXITSTATUS(exit_status) if os.WIFEXITED(exit_status) else 0
+
+    with open(case["metadata"], "w", encoding="utf-8") as f:
+        if exit_signal == SETUP_ERROR_SIGNAL and not killed:
+            f.write("status:XX\n")
+            f.write("message:Failed to set up the case process\n")
+            return
+
+        f.write(f"time:{resource_usage.ru_utime + resource_usage.ru_stime:.3f}\n")
+        f.write(f"time-wall:{time.monotonic() - execution.start_time:.3f}\n")
+        f.write(f"max-rss:{resource_usage.ru_maxrss}\n")
+        f.write(f"csw-voluntary:{resource_usage.ru_nvcsw}\n")
+        f.write(f"csw-forced:{resource_usage.ru_nivcsw}\n")
+        if killed:
+            if exit_signal != 0:
+                f.write(f"exitsig:{exit_signal}\n")
+            else:
+                f.write(f"exitcode:{exit_code}\n")
+            f.write("killed:1\n")
+            f.write("status:TO\n")
+            f.write("message:Timed out\n")
+        elif exit_signal != 0:
+            f.write(f"exitsig:{exit_signal}\n")
+            f.write("status:SG\n")
+            f.write(f"message:Caught fatal signal {exit_signal}\n")
+        else:
+            f.write(f"exitcode:{exit_code}\n")
+            if exit_code != 0:
+                f.write("status:RE\n")
+                f.write(f"message:Exited with status code {exit_code}\n")
+
+
+def setup_child(case: Case, redirect_stdin: bool) -> None:
+    """Apply the case's limits and redirect stdio. Runs in the child process."""
+    limit = case["limit"]
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
+    resource.setrlimit(resource.RLIMIT_NPROC, (limit["processes"], limit["processes"]))
+    resource.setrlimit(resource.RLIMIT_AS, (limit["memory"], limit["memory"]))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit["output_size"], limit["output_size"]))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit["open_files"], limit["open_files"]))
+
+    if redirect_stdin:
+        os.close(0)
+        if os.open(case["input"], os.O_RDONLY) != 0:
+            raise OSError("failed to redirect stdin")
+    os.close(1)
+    if os.open(case["output"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666) != 1:
+        raise OSError("failed to redirect stdout")
+    os.dup2(1, 2)
+
+
+def run_stdio_child(submission: typing.Any) -> typing.NoReturn:
+    """Run the submission like `python submission.py` would. Runs in the child."""
+    namespace = {"__name__": "__main__", "__file__": "submission.py"}
+    try:
+        if isinstance(submission, BaseException):
+            raise submission  # it failed to compile
+        exec(submission, namespace)
+    except SystemExit:
+        raise  # let the interpreter handle the exit code, as for a normal script
+    except BaseException as exc:
+        # Print the traceback like the interpreter would, without this
+        # runner's own frame (exec is called from here).
+        # (Python 3.13+'s excepthook ignores its tb argument and prints
+        # exc.__traceback__, so set it on the exception too.)
+        tb = exc.__traceback__.tb_next if exc.__traceback__ else None
+        sys.excepthook(type(exc), exc.with_traceback(tb), tb)
+        flush_stdio()
+        os._exit(1)
+    flush_stdio()
+    os._exit(0)
+
+
+def run_unit_child(case: Case) -> typing.NoReturn:
+    import pytest  # already imported by the parent; this is just a lookup
+
+    code = pytest.main(["-p", "no:cacheprovider", f"submission_test.py::{case['name']}"])
+    flush_stdio()
+    os._exit(int(code))
+
+
+def flush_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def main() -> None:
+    with open("config.json", "rb") as f:
+        config: Config = json.load(f)
+
+    mode = config["mode"]
+    cases = config["cases"]
+
+    submission: typing.Any = None
+    if mode == "stdio":
+        with open(config["submission"], "r", encoding="utf-8") as f:
+            source = f.read()
+        try:
+            submission = compile(source, "submission.py", "exec")
+        except BaseException as exc:  # SyntaxError, ValueError (null bytes), ...
+            submission = exc
+    else:
+        import pytest  # noqa: F401  # import once here so children don't have to
+
+    # Note: the selector's file descriptor is inherited by every child, which
+    # is why the Go side adds 1 to each case's open-file limit.
+    selector = selectors.DefaultSelector()
+    executions: dict[int, Execution] = {}
+
+    for idx, case in enumerate(cases):
+        pid = os.fork()
+
+        if pid == 0:  # Child process
+            try:
+                setup_child(case, redirect_stdin=(mode == "stdio"))
+            except BaseException:
+                os.kill(os.getpid(), SETUP_ERROR_SIGNAL)
+                os._exit(1)  # not reached
+
+            if mode == "stdio":
+                run_stdio_child(submission)
+            else:
+                run_unit_child(case)
+
+        executions[idx] = Execution(idx, pid, time.monotonic())
+
+    for execution in executions.values():
+        execution.fd = os.pidfd_open(execution.pid, 0)
+        selector.register(execution.fd, selectors.EVENT_READ, execution)
+
+    last_timeout_check = 0.0
+
+    while executions:
+        for key, _ in selector.select(timeout=STATUS_POLL_TIMEOUT):
+            execution: Execution = key.data
+            _, exit_status, resource_usage = os.wait4(execution.pid, 0)
+            write_metadata(cases[execution.idx], execution, False, exit_status, resource_usage)
+            selector.unregister(execution.fd)
+            os.close(execution.fd)
+            del executions[execution.idx]
+
+        current_time = time.monotonic()
+        if current_time - last_timeout_check <= TIMEOUT_CHECK_INTERVAL:
+            continue
+        last_timeout_check = current_time
+
+        for execution in list(executions.values()):
+            limit = cases[execution.idx]["limit"]["time"]
+            try:
+                cpu_time = get_proc_time(execution.pid)
+            except (OSError, ValueError, IndexError):
+                cpu_time = 0.0  # couldn't read it; the wall-time check still applies
+
+            if cpu_time > limit["real"] or current_time - execution.start_time > limit["wall"]:
+                selector.unregister(execution.fd)
+                os.close(execution.fd)
+                os.kill(execution.pid, signal.SIGKILL)
+                _, exit_status, resource_usage = os.wait4(execution.pid, 0)
+                write_metadata(cases[execution.idx], execution, True, exit_status, resource_usage)
+                del executions[execution.idx]
+
+
+if __name__ == "__main__":
+    main()

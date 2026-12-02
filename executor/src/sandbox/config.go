@@ -28,6 +28,7 @@ type ConfigTimeoutIsolate struct {
 
 type ConfigTimeout struct {
 	WaitDelay   time.Duration
+	BoxWait     time.Duration
 	Isolate     ConfigTimeoutIsolate
 	WallDefault time.Duration
 }
@@ -52,6 +53,7 @@ var Config = ConfigType{
 	},
 	Timeout: ConfigTimeout{
 		WaitDelay: env.GetDurationEnvWithDefault("EXEC_WAIT_DELAY", 5*time.Second),
+		BoxWait:   env.GetDurationEnvWithDefault("ISOLATE_BOX_WAIT_TIMEOUT", 60*time.Second),
 		Isolate: ConfigTimeoutIsolate{
 			Init:    env.GetDurationEnvWithDefault("ISOLATE_INIT_TIMEOUT", 5*time.Second),
 			Exec:    env.GetDurationEnvWithDefault("ISOLATE_EXEC_TIMEOUT", 5*time.Second),

@@ -1,0 +1,319 @@
+# API Reference
+
+| Endpoint | Description |
+|---|---|
+| `POST /python/execute` | Run a submission against stdio and/or unit test sets. |
+| `GET /health` | Liveness check. Returns `200 {"status": "ok"}`. |
+
+`POST /python/execute` reads the raw body as JSON regardless of `Content-Type`.
+
+- [Request](#request)
+  - [Stdio sets](#stdio-sets)
+  - [Unit sets](#unit-sets)
+  - [Limits](#limits)
+- [Response](#response)
+  - [Statuses](#statuses)
+  - [Per-level behaviour](#per-level-behaviour)
+- [Errors](#errors)
+- [Examples](#examples)
+
+---
+
+## Request
+
+> ⚠️ **All keys are `snake_case`.** Unknown keys, including camelCase spellings
+> such as `stdioSets` or `isolationLevel`, are **silently ignored**. Their
+> defaults apply instead.
+
+```jsonc
+{
+  "version": "3.12",                 // required; one of PYTHON_AVAILABLE_VERSIONS
+  "submission": "print(input())",    // required; the Python source code
+  "colored_diagnostics": false,      // optional; ANSI colours in tracebacks / pytest output
+  "stdio_sets": [ /* StdioSet */ ],  // optional
+  "unit_sets":  [ /* UnitSet  */ ]   // optional
+}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `version` | string | — (**required**) | Must be listed in `PYTHON_AVAILABLE_VERSIONS`. It selects the interpreter through `PYTHON_PATH`. |
+| `submission` | string | — (**required**) | Source code of the submission. |
+| `colored_diagnostics` | bool | `false` | When true, sets `PYTHON_COLORS`, `PY_COLORS`, `FORCE_COLOR` and `PY_FORCE_COLOR`. When false, sets `NO_COLOR=1`. |
+| `stdio_sets` | `StdioSet[]` | `[]` | Groups of stdin/stdout cases. |
+| `unit_sets` | `UnitSet[]` | `[]` | Groups of pytest snippets. |
+
+A request can have at most **16 sets** (`stdio_sets` and `unit_sets` combined),
+and each set at most **1024 cases**.
+
+### Stdio sets
+
+The submission runs as a script (`__name__ == "__main__"`) with the case's
+`input` on stdin. **stdout and stderr are merged** into `output`.
+
+```jsonc
+{
+  "isolation_level": "medium",   // "medium" (default) | "high"
+  "limit": { /* Limit */ },      // batch limit: medium only
+  "cases": [
+    { "input": "1 2\n", "limit": { /* Limit */ } }
+  ]
+}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `isolation_level` | string | `"medium"` | `medium` or `high`. `low` is **not** valid for stdio sets. |
+| `limit` | Limit | [batch defaults](#limits) | Applies to the whole sandbox running each batch of up to 64 cases. Used only by `medium`. |
+| `cases[].input` | string | `""` | Sent to stdin. |
+| `cases[].limit` | Limit | [case defaults](#limits) | Applies to each case. |
+
+### Unit sets
+
+Each case's `script` becomes the **body of a pytest test function**
+(`test_0`, `test_1`, …). Inside it, the submission is available as the module
+**`submission`**. It is imported when the test runs, so code under
+`if __name__ == "__main__":` does **not** run. Conceptually:
+
+```python
+def test_0():
+    import submission
+    <script of case 0>
+```
+
+A case passes if its function returns without raising, so use `assert`:
+
+```jsonc
+{
+  "isolation_level": "low",      // "low" (default) | "medium" | "high"
+  "limit": { /* Limit */ },      // set/batch limit: low & medium only
+  "cases": [
+    { "script": "assert submission.add(1, 2) == 3", "limit": { /* Limit */ } }
+  ]
+}
+```
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `isolation_level` | string | `"low"` | `low`, `medium` or `high`. |
+| `limit` | Limit | [batch defaults](#limits) | `low`: limit for the single pytest run. `medium`: limit for each batch of up to 64 cases. Ignored by `high`. |
+| `cases[].script` | string | — (**required**, not blank) | Body of the test function. Multi-line scripts are fine. |
+| `cases[].limit` | Limit | [case defaults](#limits) | Used by `medium` and `high`. **Ignored by `low`.** |
+
+Things to know when writing scripts:
+
+- Scripts are compiled as written. Their code is parsed and wrapped in a
+  function (not re-indented as text), so multi-line string literals are left
+  unchanged.
+- pytest's assertion rewriting applies, so a failed `assert a == b` shows both
+  values in `output`.
+- A syntax error in a script fails **only that test** (`RE`, with the
+  `SyntaxError` in `output`).
+- If the submission itself fails to import (syntax error, exception at module
+  level), **every test fails** with `RE`, and each test's `output` shows the
+  real error.
+- Scripts are separate functions: variables don't carry over between tests.
+  With `low`, tests do share one interpreter, so module-level state in
+  `submission` persists from one test to the next.
+- Scripts run in a sandbox with no network and only the standard library plus
+  whatever is installed system-wide.
+
+### Limits
+
+Every `limit` object has the same shape. Every field is optional, and missing
+fields get the default for that context.
+
+```jsonc
+{
+  "time": {
+    "real": 1,          // CPU-time limit, seconds (float, > 0)
+    "wall": 0           // wall-clock limit, seconds (float, >= 0; 0 = auto)
+  },
+  "memory": 33554432,   // bytes (> 0)
+  "processes": 1,       // max processes/threads (> 0)
+  "open_files": 4,      // max open file descriptors (> 0)
+  "output_size": 1048576 // max size of any written file, incl. stdout, bytes (> 0)
+}
+```
+
+- `time.real` is **CPU time** (user + system), despite its name.
+- `time.wall` = `0` means **auto**: `max(4 × real, real + 4)` seconds.
+- `memory` is enforced as an address-space limit, and the reported usage is
+  peak RSS. Python's own baseline usage counts against it.
+- Values above the maximum are rejected with `422`.
+
+**Defaults and maxima.** MiB = 1,048,576 bytes.
+
+| Context | | `time.real` | `time.wall` | `memory` | `processes` | `open_files` | `output_size` |
+|---|---|---|---|---|---|---|---|
+| Stdio **case** | default | 1 s | auto | 32 MiB | 1 | 4 | 1 MiB |
+| | max | 15 s | 60 s | 256 MiB | 4 | 16 | 16 MiB |
+| Unit **case** | default | 1 s | auto | 128 MiB | 1 | 12 | 1 MiB |
+| | max | 15 s | 60 s | 256 MiB | 4 | 16 | 16 MiB |
+| Stdio / unit **set (batch)** | default | 5 s | auto | 128 MiB | 128 | 512 | 4 MiB |
+| | max | 15 s | 60 s | 256 MiB | 256 | 1024 | 16 MiB |
+
+These values are compiled in (`src/handlers/python/config.go`). pytest alone
+uses about 40 MiB of RSS, which is why unit cases get a higher memory default.
+
+> In `medium`, a batch runs up to 64 cases **in parallel inside one sandbox**.
+> The set-level `limit` caps the whole batch, so make it generous enough for
+> every case in the batch together. If the batch as a whole hits its set-level
+> limit, the cases that hadn't finished get that status (`TLE`, `MLE` or
+> `OLE`). Cases that already finished keep their own results.
+
+---
+
+## Response
+
+`200 OK` whenever the request is valid and could be run, even when every case
+failed.
+
+```jsonc
+{
+  "outputs": [   // one array per stdio_sets entry, same order
+    [ { "output": "3\n", "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.012, "memory": 9437184 } ]
+  ],
+  "tests": [     // one array per unit_sets entry, same order
+    [ { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0004, "memory": 0 } ]
+  ]
+}
+```
+
+`outputs[i][j]` is the result of `stdio_sets[i].cases[j]`, and `tests[i][j]`
+is the result of `unit_sets[i].cases[j]`. Both arrays are always present and
+are `[]` when there are no sets.
+
+| Field | Type | Description |
+|---|---|---|
+| `output` | string | Stdio: merged stdout and stderr. Unit: see [per-level behaviour](#per-level-behaviour). Invalid UTF-8 is replaced with `U+FFFD`. |
+| `passed` | bool | *(tests only)* Whether the test passed. |
+| `status` | string | See [Statuses](#statuses). |
+| `exit_code` | int | Process exit code. |
+| `exit_signal` | int | Terminating signal number, or `0`. |
+| `time` | float | CPU time in seconds. |
+| `memory` | int | Peak RSS in bytes. |
+
+### Statuses
+
+Statuses are checked in this order, and the first match wins:
+
+| Status | Meaning | Rule |
+|---|---|---|
+| `IE` | Internal error | The sandbox failed (isolate error, the batch runner crashed, the pytest report couldn't be read and so on). Not the submission's fault. Check the logs. |
+| `TLE` | Time limit exceeded | The process was killed for timing out, or used more CPU or wall time than its limit. |
+| `MLE` | Memory limit exceeded | Peak RSS > `memory`, **or** a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. This catches Python `MemoryError`. |
+| `OLE` | Output limit exceeded | A non-zero exit, and output length ≥ `output_size`. |
+| `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**. |
+| `OK` | Ran to completion | Exit code 0. For stdio this does **not** mean the output is correct. |
+
+Because the limits are enforced by the operating system, `TLE`, `MLE` and
+`OLE` are detected heuristically. Treat them as best-effort labels.
+
+### Per-level behaviour
+
+| | `output` | `time` / `memory` | `passed` |
+|---|---|---|---|
+| Stdio `medium` / `high` | stdout + stderr | measured for each case | — |
+| Unit `high` / `medium` | full pytest terminal output for that test | measured for each case | `status == "OK"` and exit code 0 |
+| Unit `low` | Failure report only (pytest `longrepr` for setup/call/teardown). Empty when the test passed. | `time` = pytest's duration for the test; `memory` is always `0` | pytest outcome is `passed` |
+
+More unit `low` details:
+
+- A test that fails gets `status: "RE"` with a synthesised `exit_code: 1`.
+- If the pytest run as a whole hits a set-level limit or an internal error,
+  **every** case gets that status (`TLE`/`MLE`/`OLE`/`IE`), and all other
+  fields are zeroed.
+
+---
+
+## Errors
+
+| Status | When | Body |
+|---|---|---|
+| `400 Bad Request` | The body is not a JSON object (malformed, empty, an array and so on). | `{"errors": ["JSON parse error: <detail>"], "properties": {}}` |
+| `422 Unprocessable Entity` | A field fails validation. | A nested error tree (see below). |
+| `413 Request Entity Too Large` | The body is over 4 MiB (Fiber default). | Fiber's default error body. |
+| `503 Service Unavailable` | Some part of the request waited longer than `ISOLATE_BOX_WAIT_TIMEOUT` (default 60 s) for a free sandbox, or the server is shutting down. Nothing is returned for the request's other cases; retry later. | `{"errors": ["no sandbox became available within 1m0s; try again later"], "properties": {}}` |
+| `500 Internal Server Error` | Unexpected failure in the service itself. | `{"errors": ["internal error"], "properties": {}}` |
+| `404` / `405` | Wrong path or method. | Fiber's default error body. |
+
+The `422` body mirrors the shape of the request. Objects get `properties`,
+arrays get `items` (index-aligned), and every node has an `errors` list.
+Example, from the actual validator output:
+
+```json
+{
+  "errors": [],
+  "properties": {
+    "version":    { "errors": ["unsupported version"] },
+    "submission": { "errors": ["submission is required"] },
+    "stdio_sets": {
+      "errors": [],
+      "items": [
+        {
+          "errors": [],
+          "isolation_level": { "errors": ["invalid isolation level"] },
+          "cases": {
+            "errors": [],
+            "items": [
+              { "errors": [], "limit": { "errors": [], "memory": { "errors": ["stdio case memory limit must be positive"] } } }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+---
+
+## Examples
+
+### Stdio, one case per sandbox, custom limits
+
+```json
+{
+  "version": "3.12",
+  "submission": "import sys\nn = int(sys.stdin.readline())\nprint(sum(range(n + 1)))",
+  "stdio_sets": [
+    {
+      "isolation_level": "high",
+      "cases": [
+        { "input": "10\n" },
+        { "input": "100000000\n", "limit": { "time": { "real": 2 }, "memory": 67108864 } }
+      ]
+    }
+  ]
+}
+```
+
+### Unit tests
+
+```json
+{
+  "version": "3.12",
+  "submission": "def add(a, b):\n    return a + b\n",
+  "unit_sets": [
+    {
+      "cases": [
+        { "script": "assert submission.add(1, 2) == 3" },
+        { "script": "result = submission.add(-1, 1)\nassert result == 0, f'got {result}'" }
+      ]
+    }
+  ]
+}
+```
+
+Possible response (values are examples):
+
+```json
+{
+  "outputs": [],
+  "tests": [[
+    { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0003, "memory": 0 },
+    { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0002, "memory": 0 }
+  ]]
+}
+```

@@ -1,0 +1,239 @@
+# NextGen AI — Code Executor
+
+A small HTTP service that runs **user-submitted Python code** inside the
+[isolate](https://github.com/ioi/isolate) sandbox and returns judge-style
+results (output, status, CPU time, memory). It is built with
+[Go Fiber v3](https://github.com/gofiber/fiber) and is meant to sit behind
+the NextGen AI backend, usually reached over a Unix socket.
+
+It supports two kinds of tests:
+
+- **Stdio tests**: run the submission as a script with a given stdin and
+  capture stdout and stderr. The backend compares the output itself; this
+  service does **not** check correctness.
+- **Unit tests**: run small pytest snippets against the submission, which is
+  imported as a module. Pass/fail is reported for each test.
+
+Each test set picks an **isolation level**, which trades speed for isolation
+(see [Isolation levels](#isolation-levels)).
+
+> The full request and response format is in **[docs/API.md](docs/API.md)**.
+
+---
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Requirements](#requirements)
+- [Configuration](#configuration)
+- [Isolation levels](#isolation-levels)
+- [Project layout](#project-layout)
+- [Operational notes](#operational-notes)
+
+---
+
+## Quick start
+
+```bash
+cp .env.example .env        # then edit it: see Configuration below
+go run ./src                # or: go build -o executor ./src && ./executor
+```
+
+Run the service **from the repository root**. The `.env` file and the
+default helper-script paths (`./helpers/python/...`) are resolved against the
+current working directory.
+
+Example request (TCP mode, i.e. `SOCKET_PATH` empty):
+
+```bash
+curl -s http://localhost:6173/python/execute \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "version": "3.12",
+        "submission": "a, b = map(int, input().split())\nprint(a + b)",
+        "stdio_sets": [{ "cases": [{ "input": "1 2\n" }, { "input": "40 2\n" }] }]
+      }'
+```
+
+```json
+{
+  "outputs": [[
+    { "output": "3\n",  "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.012, "memory": 9437184 },
+    { "output": "42\n", "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.011, "memory": 9437184 }
+  ]],
+  "tests": []
+}
+```
+
+The `time` and `memory` values above are only examples.
+
+Over a Unix socket:
+
+```bash
+curl -s --unix-socket /var/run/sockets/executor.sock http://localhost/python/execute \
+  -H 'Content-Type: application/json' -d @request.json
+```
+
+---
+
+## Requirements
+
+The service is Linux-only, because isolate is Linux-only.
+
+| Component | Notes |
+|---|---|
+| Go **1.26+** | Required by Fiber v3.7 (`go.mod` says `go 1.26.0`). |
+| **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
+| Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.12`). |
+| `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
+
+### Matching your isolate install
+
+The defaults in this repo assume isolate was built from source
+(`/usr/local/bin/isolate`, box root `/var/local/lib/isolate`). Distro packages
+use different paths. For example, the Debian/Ubuntu package installs
+`/usr/bin/isolate` with `box_root = /var/lib/isolate` in `/etc/isolate`.
+
+Check `box_root` in your isolate config file and set:
+
+```dotenv
+ISOLATE_PATH=/usr/bin/isolate
+ISOLATE_BOXES_ROOT=/var/lib/isolate/
+```
+
+If `ISOLATE_BOXES_ROOT` is wrong, every execution fails with status `IE`. The
+service writes input files directly into `<ISOLATE_BOXES_ROOT>/<box-id>/box/`,
+so it also needs read/write access there. You can run
+`isolate-check-environment` (shipped with isolate) to check the host setup.
+
+### Docker
+
+A Dockerfile is planned for this repository. Compose and orchestration files
+will live outside this repo. Until then, the table above lists what the
+container image needs. Remember that isolate needs elevated privileges in a
+container (it creates namespaces and, if enabled, cgroups).
+
+---
+
+## Configuration
+
+Configuration comes from environment variables. If a `.env` file exists in the
+working directory it is loaded at startup; real environment variables take
+precedence. All values are read **once at startup**.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SOCKET_PATH` | *(empty)* | If set, listen on this Unix socket and ignore `HOST`/`PORT`. The socket is created with mode `0777`. |
+| `HOST` | *(empty → all interfaces)* | TCP bind host, used only when `SOCKET_PATH` is empty. |
+| `PORT` | `6173` | TCP port. |
+| `SHUTDOWN_TIMEOUT` | `30s` | On SIGINT/SIGTERM, how long to wait for in-flight requests before aborting them (they get `503`). Give your container runtime a longer stop grace period than this (e.g. compose `stop_grace_period`). |
+| `LOG_LEVEL` | `WARN` | `DEBUG`, `INFO`, `WARN`/`WARNING` or `ERROR`. Any other value aborts startup. Logs go to stdout in slog text format. |
+| `CONCURRENT_EXEC_LIMIT` | `16` | Number of isolate boxes, i.e. the maximum number of sandboxes running at once. Box IDs `0 … N-1` are used. |
+| `ISOLATE_PATH` | `/usr/local/bin/isolate` | Path to the isolate binary. |
+| `ISOLATE_BOXES_ROOT` | `/var/local/lib/isolate/` | Must equal isolate's `box_root`. |
+| `TEMP_PATH` | `/tmp/nextgen-ai-executor` | Scratch directory for metadata and reports. ⚠️ **Deleted and recreated at startup.** Never point it at a shared directory. |
+| `EXEC_WAIT_DELAY` | `5s` | Grace period for isolate's I/O to close after it is killed (`exec.Cmd.WaitDelay`). |
+| `ISOLATE_INIT_TIMEOUT` | `5s` | Timeout for `isolate --init`. |
+| `ISOLATE_EXEC_TIMEOUT` | `5s` | Extra time allowed on top of the sandbox wall-clock limit before isolate itself is killed. |
+| `ISOLATE_CLEANUP_TIMEOUT` | `5s` | Timeout for `isolate --cleanup`. |
+| `ISOLATE_BOX_WAIT_TIMEOUT` | `60s` | How long a set, batch or case may wait for a free box. If any part of a request waits longer, the whole request is aborted with `503`. |
+| `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
+| `PYTHON_AVAILABLE_VERSIONS` | `3.12` | Comma-separated list of accepted `version` values (no spaces). |
+| `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit). |
+| `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
+| `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
+
+Durations use Go syntax (`500ms`, `5s`, `1m`). Malformed numbers or durations
+abort startup.
+
+Per-request resource limits (time, memory, processes and so on) have built-in
+defaults and maxima defined in `src/handlers/python/config.go`. They are not
+environment variables. See [docs/API.md § Limits](docs/API.md#limits).
+
+---
+
+## Isolation levels
+
+| Level | Stdio sets | Unit sets | How it runs |
+|---|:-:|:-:|---|
+| `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) |
+| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` forks one process per case and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user. |
+| `high` | ✅ | ✅ | **One sandbox per case.** Strongest isolation and the most accurate measurements, but slowest, and it uses the most boxes. |
+
+All sets and batches in a request run concurrently. They queue for the shared
+pool of `CONCURRENT_EXEC_LIMIT` boxes.
+
+---
+
+## Project layout
+
+```
+.
+├── src/
+│   ├── main.go                  # Entry point: Fiber app, listener, /health, graceful shutdown
+│   ├── handlers/python/
+│   │   ├── handler.go           # Handler type, route registration (POST /python/execute)
+│   │   ├── execute.go           # Request parsing and scheduling, error responses
+│   │   ├── stdio.go             # Stdio sets (medium / high)
+│   │   ├── unit.go              # Unit sets (low / medium / high)
+│   │   ├── batch.go             # Shared medium-isolation batch execution
+│   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
+│   │   ├── schema.go            # Request/response types + zog validation schemas
+│   │   └── config.go            # Interpreter paths, versions, request caps, limit defaults & maxima
+│   ├── sandbox/
+│   │   ├── sandbox.go           # isolate wrapper: box pool, init/run/cleanup, file I/O
+│   │   ├── metadata.go          # Parser for isolate's --meta file format
+│   │   └── config.go            # isolate paths, timeouts, concurrency
+│   └── utils/
+│       ├── env/                 # .env loading + typed env getters
+│       ├── file/                # File copy helper
+│       └── logger/              # slog logger
+├── helpers/python/
+│   ├── batch_runner.py          # Medium-isolation runner (runs inside the sandbox)
+│   ├── unit_test_module.py      # Builds pytest tests from unit-test scripts (runs inside the sandbox)
+│   └── unit_color_conftest.py   # Colours low-isolation failure reports
+├── tests/
+│   └── integration_test.go      # Black-box tests against real isolate
+└── .env.example
+```
+
+---
+
+## Testing
+
+```bash
+go test ./tests/ -v
+```
+
+The integration tests build the binary, start it on a random port with a
+temporary `TEMP_PATH`, and send real requests. They read `ISOLATE_PATH` and
+`PYTHON_AVAILABLE_VERSIONS` from the environment or the repo's `.env`, and skip
+everything if isolate isn't runnable. They skip the low-isolation unit tests if
+`pytest-json-report` isn't importable inside the sandbox. They use box IDs
+`0 … CONCURRENT_EXEC_LIMIT-1`, so don't run them while a local executor is
+running against the same box root.
+
+---
+
+## Operational notes
+
+- **Health check.** `GET /health` returns `200 {"status":"ok"}`.
+- **No authentication.** Anyone who can reach the socket or port can run code
+  in the sandbox. Use the Unix socket, or a private network, and control access
+  to the socket's directory, since the socket file itself is world-writable.
+- **Request size.** At most 16 sets (stdio and unit combined) and 1024 cases
+  per set. Fiber's default 4 MiB body limit also applies.
+- **Queueing.** Work waits up to `ISOLATE_BOX_WAIT_TIMEOUT` for a free box.
+  After that the request is aborted with `503`, and its running sandboxes are
+  stopped. Fiber can't detect client disconnects, so a client that gives up
+  does **not** cancel its work.
+- **Shutdown.** SIGINT/SIGTERM stops accepting connections and waits up to
+  `SHUTDOWN_TIMEOUT` for in-flight requests. Requests still running after that
+  are aborted with `503`, and their boxes are cleaned up before exit.
+- **One instance per box root.** Box IDs are fixed (`0 … N-1`). Don't run two
+  executors, or another isolate user, against the same `box_root` unless they
+  use separate isolate configurations.
+- **Startup cleanup.** `TEMP_PATH` is wiped on every start.
+- **Errors inside the sandbox** never cause an HTTP error (except the `503`s above). They show up per case
+  as status `IE` (internal error), and details go to the logs. Set
+  `LOG_LEVEL=DEBUG` to see the exact isolate command lines.

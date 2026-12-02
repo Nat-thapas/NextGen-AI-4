@@ -12,7 +12,7 @@ import (
 
 func init() {
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Fatalf("failed to load environment variales from .env file. error: %v\n", err)
+		log.Fatalf("failed to load environment variables from .env file. error: %v\n", err)
 	}
 }
 

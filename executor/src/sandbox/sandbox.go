@@ -3,13 +3,14 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -58,28 +59,59 @@ type ExecResult struct {
 	Metadata      ExecResultMeta
 }
 
-var boxes = make(chan int, Config.Concurrency.Limit)
+// ErrNoBoxAvailable is returned by Execute when no sandbox box became free
+// within Config.Timeout.BoxWait.
+var ErrNoBoxAvailable = errors.New("no sandbox box became available in time")
 
-func init() {
+// boxes is the pool of free isolate box IDs. It is filled by Init.
+var boxes chan int
+
+// Init prepares the box pool and the temp directory. It must be called once
+// before Execute. Note that it deletes and recreates Config.Path.Temp.
+func Init() error {
+	boxes = make(chan int, Config.Concurrency.Limit)
 	for i := 0; i < Config.Concurrency.Limit; i++ {
 		boxes <- i
 	}
 
 	if err := os.RemoveAll(Config.Path.Temp); err != nil {
-		log.Fatalf("failed to cleanup temp directory at %s. error: %v\n", Config.Path.Temp, err)
+		return fmt.Errorf("failed to clean up temp directory at %s: %w", Config.Path.Temp, err)
 	}
-
 	if err := os.MkdirAll(Config.Path.Temp, 0750); err != nil {
-		log.Fatalf("failed to create temp directory at %s. error: %v\n", Config.Path.Temp, err)
+		return fmt.Errorf("failed to create temp directory at %s: %w", Config.Path.Temp, err)
 	}
-
 	if err := os.MkdirAll(Config.Path.Metadata, 0750); err != nil {
-		log.Fatalf("failed to create metadata directory at %s. error: %v\n", Config.Path.Metadata, err)
+		return fmt.Errorf("failed to create metadata directory at %s: %w", Config.Path.Metadata, err)
+	}
+	return nil
+}
+
+// acquireBox takes a free box ID from the pool, waiting at most
+// Config.Timeout.BoxWait or until ctx is cancelled.
+func acquireBox(ctx context.Context) (int, error) {
+	timer := time.NewTimer(Config.Timeout.BoxWait)
+	defer timer.Stop()
+
+	select {
+	case id := <-boxes:
+		return id, nil
+	case <-timer.C:
+		return 0, ErrNoBoxAvailable
+	case <-ctx.Done():
+		return 0, ctx.Err()
 	}
 }
 
+// Execute runs command inside a free isolate box.
+//
+// It returns ErrNoBoxAvailable if no box became free in time, and ctx.Err()
+// if ctx was cancelled while waiting or running. Any other error means the
+// sandbox itself failed (an internal error, not a problem with the program).
 func Execute(ctx context.Context, command []string, options ExecOptions) (ExecResult, error) {
-	id := <-boxes
+	id, err := acquireBox(ctx)
+	if err != nil {
+		return ExecResult{}, err
+	}
 	defer func() { boxes <- id }()
 
 	logger.Logger.Debug("sandbox: starting execution", "boxId", id)
@@ -102,7 +134,8 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	logger.Logger.Debug("sandbox: initialization completed, setting up sandbox", "boxId", boxId)
 
 	defer func() {
-		cleanupCmdCtx, cleanupCmdCancel := context.WithTimeout(ctx, Config.Timeout.Isolate.Cleanup)
+		// Clean up even if ctx was cancelled; otherwise the box would be left dirty.
+		cleanupCmdCtx, cleanupCmdCancel := context.WithTimeout(context.WithoutCancel(ctx), Config.Timeout.Isolate.Cleanup)
 		defer cleanupCmdCancel()
 
 		cleanupCmd := exec.CommandContext(cleanupCmdCtx, Config.Path.Isolate, "--cleanup", "-b", boxId)
@@ -127,7 +160,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 				logger.Logger.Error("sandbox: failed to create stdin file", "boxId", boxId, "error", err, "destinationPath", destinationPath)
 				return fmt.Errorf("failed to create stdin file. error: %w", err)
 			}
-			logger.Logger.Debug("created stdin file", "boxId", boxId, "destinationPath", destinationPath)
+			logger.Logger.Debug("sandbox: created stdin file", "boxId", boxId, "destinationPath", destinationPath)
 			return nil
 		})
 		isolateArgs = append(isolateArgs, "-i", Config.Path.Stdin)
@@ -225,8 +258,15 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	} else {
 		execCmd.Stdin = nil
 	}
+	// On cancellation, ask isolate to stop (it kills the box's processes on
+	// SIGTERM). If it doesn't exit within WaitDelay it is killed outright.
+	execCmd.Cancel = func() error { return execCmd.Process.Signal(syscall.SIGTERM) }
 	execCmd.WaitDelay = Config.Timeout.WaitDelay
 	execOutput, execErr := execCmd.CombinedOutput()
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ExecResult{}, ctxErr
+	}
 
 	exitCode := 0
 	if execErr != nil {
@@ -289,7 +329,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 			logger.Logger.Error("sandbox: failed to parse metadata", "boxId", boxId, "error", err, "metadataPath", metadataPath)
 			return fmt.Errorf("failed to parse metadata: %w", err)
 		}
-		logger.Logger.Debug("sandobx: parsed metadata", "boxId", boxId, "metadataPath", metadataPath)
+		logger.Logger.Debug("sandbox: parsed metadata", "boxId", boxId, "metadataPath", metadataPath)
 		return nil
 	})
 

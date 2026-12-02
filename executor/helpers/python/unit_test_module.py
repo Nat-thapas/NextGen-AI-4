@@ -1,0 +1,103 @@
+"""Test module for unit sets.
+
+This file runs *inside* the isolate sandbox, copied in as
+``submission_test.py``. It reads the test scripts from ``tests.json`` (a JSON
+list of strings) and defines one pytest test function per script:
+``test_0``, ``test_1``, ...
+
+Each script becomes the body of its test function. The submission is available
+as the module ``submission``, imported when the test runs.
+
+Scripts are parsed with ``ast`` rather than pasted into a source file with
+extra indentation. This means that:
+
+- multi-line string literals in a script are left unchanged;
+- a script with a syntax error fails only its own test;
+- a submission that fails to import fails each test with the real error,
+  instead of breaking test collection for the whole module.
+
+pytest's assertion rewriting is applied to each script, so failed ``assert``
+statements show the usual introspection (e.g. ``assert 3 == 4``).
+"""
+
+import ast
+import json
+import linecache
+import typing
+
+try:
+    from _pytest.assertion.rewrite import rewrite_asserts
+except ImportError:  # pragma: no cover - very old/new pytest; fall back to plain asserts
+    rewrite_asserts = None
+
+TESTS_PATH = "tests.json"
+
+
+def _register_source(filename: str, source: str) -> None:
+    # Lets tracebacks and pytest show the script's source lines.
+    lines = source.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    linecache.cache[filename] = (len(source), None, lines, filename)
+
+
+def _compile_body(index: int, source: str) -> typing.Callable[[dict], None]:
+    """Compile a script into a function that runs it with the given globals."""
+    filename = f"test_{index}.py"
+    _register_source(filename, source)
+
+    tree = ast.parse(source, filename)
+
+    # Wrap the script's statements in `def __test_body__(): ...`, keeping
+    # their original line numbers.
+    func = ast.parse("def __test_body__():\n    pass\n").body[0]
+    assert isinstance(func, ast.FunctionDef)
+    func.body = tree.body or [ast.Pass()]
+    module = ast.Module(body=[func], type_ignores=[])
+    ast.fix_missing_locations(module)
+
+    if rewrite_asserts is not None:
+        rewrite_asserts(module, source.encode("utf-8"), filename)
+
+    code = compile(module, filename, "exec")
+
+    def run(namespace: dict) -> None:
+        __tracebackhide__ = True
+        exec(code, namespace)
+        namespace["__test_body__"]()
+
+    return run
+
+
+def _define_test(index: int, source: str) -> typing.Callable[[], None]:
+    try:
+        body = _compile_body(index, source)
+    except Exception as exc:  # SyntaxError, ValueError (null bytes), RecursionError, ...
+        # Drop the traceback into ast/compile internals; only the error itself
+        # (file, line, caret, message) is useful to the reader.
+        error = exc.with_traceback(None)
+
+        def test() -> None:
+            __tracebackhide__ = True
+            raise error
+
+    else:
+
+        def test() -> None:
+            __tracebackhide__ = True
+            import submission
+
+            body({"__name__": f"test_{index}", "submission": submission})
+
+    test.__name__ = test.__qualname__ = f"test_{index}"
+    return test
+
+
+def _load() -> None:
+    with open(TESTS_PATH, "r", encoding="utf-8") as f:
+        scripts: list[str] = json.load(f)
+    for index, source in enumerate(scripts):
+        globals()[f"test_{index}"] = _define_test(index, source)
+
+
+_load()

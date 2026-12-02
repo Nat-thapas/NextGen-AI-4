@@ -1,36 +1,78 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 
 	"nextgen-ai-executor/executor/src/handlers/python"
+	"nextgen-ai-executor/executor/src/sandbox"
+	"nextgen-ai-executor/executor/src/utils/env"
+	"nextgen-ai-executor/executor/src/utils/logger"
 )
 
 func main() {
+	if err := sandbox.Init(); err != nil {
+		log.Fatalf("failed to initialize sandbox: %v\n", err)
+	}
+
+	// signalCtx is cancelled on SIGINT/SIGTERM and starts a graceful shutdown:
+	// stop accepting connections and wait up to SHUTDOWN_TIMEOUT for in-flight
+	// requests. baseCtx is cancelled after that to abort whatever is still
+	// running (those requests get a 503).
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
+	shutdownTimeout := env.GetDurationEnvWithDefault("SHUTDOWN_TIMEOUT", 30*time.Second)
+
 	app := fiber.New()
 
-	python.RegisterHandlers(app)
+	app.Get("/health", func(c fiber.Ctx) error {
+		return c.JSON(fiber.Map{"status": "ok"})
+	})
 
+	pythonHandler := python.NewHandler(baseCtx)
+	pythonHandler.Register(app)
+
+	listenConfig := fiber.ListenConfig{
+		GracefulContext: signalCtx,
+		ShutdownTimeout: shutdownTimeout,
+	}
+
+	var address string
 	if socketPath := os.Getenv("SOCKET_PATH"); socketPath != "" {
-		log.Fatalf("server shutdown. error: %v\n", app.Listen(socketPath, fiber.ListenConfig{
-			ListenerNetwork:    fiber.NetworkUnix,
-			UnixSocketFileMode: 0777,
-		}))
+		address = socketPath
+		listenConfig.ListenerNetwork = fiber.NetworkUnix
+		listenConfig.UnixSocketFileMode = 0777
 	} else {
-		host := os.Getenv("HOST")
 		port := os.Getenv("PORT")
 		if port == "" {
 			port = "6173"
 		}
-
-		address := fmt.Sprintf("%s:%s", host, port)
-
-		log.Fatalf("server shutdown. error: %v\n", app.Listen(address, fiber.ListenConfig{
-			ListenerNetwork: fiber.NetworkTCP,
-		}))
+		address = fmt.Sprintf("%s:%s", os.Getenv("HOST"), port)
+		listenConfig.ListenerNetwork = fiber.NetworkTCP
 	}
+
+	err := app.Listen(address, listenConfig)
+
+	// Listen returns once the server has shut down (or failed to start).
+	// Abort anything still running and wait for its sandboxes to be cleaned up.
+	cancelBase()
+	pythonHandler.Wait()
+
+	if err != nil && signalCtx.Err() == nil {
+		log.Fatalf("server stopped with error: %v\n", err)
+	}
+	if err != nil {
+		logger.Logger.Warn("graceful shutdown timed out; in-flight executions were aborted", "error", err)
+	}
+	logger.Logger.Info("server stopped")
 }
