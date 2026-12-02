@@ -3,7 +3,9 @@
 The image (`Dockerfile` in the repository root) contains:
 
 - the executor binary and its Python helper scripts (`/opt/executor`);
-- [isolate](https://github.com/ioi/isolate) from its official Debian repository;
+- [isolate](https://github.com/ioi/isolate) from its official Debian repository,
+  pinned to a tested version (`ISOLATE_VERSION` build argument, see
+  [Upgrading isolate](#upgrading-isolate));
 - Debian trixie's Python 3.13, with the packages from
   [`requirements.txt`](requirements.txt) installed system-wide with pip:
   numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, and CPU-only
@@ -164,3 +166,17 @@ threads count towards the sandbox's process limit (default 1). The executor
 already sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
 `OPENCV_FOR_THREADS_NUM` and similar for every sandbox (see `sandboxEnv` in
 `src/handlers/python/config.go`).
+
+## Upgrading isolate
+
+The isolate version is pinned with the `ISOLATE_VERSION` build argument in
+the `Dockerfile` (the repository keeps old versions available). The capability
+set, `seccomp.json` and `apparmor-profile` were derived from isolate 2.7. When
+upgrading:
+
+1. Check isolate's changelog for new namespaces, mounts or syscalls.
+2. Build with the new version (`docker compose build --build-arg ISOLATE_VERSION=<version>`
+   or edit the `Dockerfile`) and run the integration tests against the
+   container, as shown above.
+3. If sandbox creation fails, the error names the failing step, as in the
+   capabilities table. Test on an AppArmor host too.

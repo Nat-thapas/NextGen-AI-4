@@ -6,6 +6,10 @@
 # docker-compose.yml and docker/README.md for the required run options.
 
 ARG GO_VERSION=1.26
+# isolate package version from its Debian repository. The capability set,
+# seccomp profile and AppArmor profile were derived for this version; re-check
+# them (see docker/README.md) when upgrading.
+ARG ISOLATE_VERSION=2.7
 
 # ---------------------------------------------------------------------------
 # Build the Go service
@@ -20,6 +24,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/executor ./src
 # ---------------------------------------------------------------------------
 # Runtime image
 FROM debian:trixie-slim
+ARG ISOLATE_VERSION
 
 # isolate from its official Debian repository (https://github.com/ioi/isolate).
 # This project targets amd64 only. The repository also publishes arm64
@@ -41,7 +46,7 @@ RUN chmod 644 /etc/apt/keyrings/isolate.asc \
 # - libgl1, libglib2.0-0t64: runtime libraries needed by opencv-python.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        isolate/trixie-isolate \
+        isolate=${ISOLATE_VERSION} \
         python3 \
         python3-pip \
         libgl1 \
