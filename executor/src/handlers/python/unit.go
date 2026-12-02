@@ -32,9 +32,9 @@ func (e *execution) unitTestFiles(scripts []string) (map[string]sandbox.ExecFile
 		"submission.py": {Content: []byte(e.data.Submission), Perm: 0644},
 		"tests.json":    {Content: testsJSON, Perm: 0644},
 	}
-	paths := map[string]sandbox.ExecFilePath{
+	paths := inputPaths(map[string]sandbox.ExecFilePath{
 		"submission_test.py": {Path: Config.Path.UnitTestModule, Perm: 0644},
-	}
+	})
 	return files, paths, nil
 }
 
@@ -100,8 +100,14 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 	}
 
 	// pytest exits with 1 when any test fails, so RE is expected here; only
-	// limits and internal errors apply to the whole set.
-	if status := classify(res.Metadata, len(res.Output), set.Limit); status != StatusOK && status != StatusRE {
+	// limits and internal errors apply to the whole set. The output covers
+	// every test, so it's only used for the output limit here; memory errors
+	// are attributed to individual tests below.
+	status := classify(res.Metadata, nil, set.Limit)
+	if status == StatusRE && len(res.Output) >= set.Limit.OutputSize {
+		status = StatusOLE
+	}
+	if status != StatusOK && status != StatusRE {
 		setAll(ExecResultTest{Status: status, Memory: res.Metadata.Memory})
 		return nil
 	}
@@ -146,6 +152,9 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 			}
 			r.Output = strings.TrimLeft(strings.Join(outputs, "\n\n"), "\n")
 			r.Status = StatusRE
+			if outputShowsMemoryError([]byte(r.Output)) {
+				r.Status = StatusMLE
+			}
 			r.ExitCode = 1
 		}
 		results[i] = r
@@ -221,7 +230,7 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, c 
 		return nil
 	}
 
-	status := classify(res.Metadata, len(res.Output), limit)
+	status := classify(res.Metadata, res.Output, limit)
 	e.result.UnitSets[setIdx][caseIdx] = ExecResultTest{
 		Output:     string(res.Output),
 		Passed:     status == StatusOK,

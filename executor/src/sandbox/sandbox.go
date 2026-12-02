@@ -238,6 +238,10 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		isolateArgs = append(isolateArgs, "-f", strconv.Itoa((options.Limit.OutputSize+1023)/1024))
 	}
 
+	for _, rule := range Config.Path.ExtraDirs {
+		isolateArgs = append(isolateArgs, "--dir="+rule)
+	}
+
 	if len(options.Env) > 0 {
 		for key, value := range options.Env {
 			isolateArgs = append(isolateArgs, "-E", key+"="+value)

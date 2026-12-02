@@ -5,7 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/Oudwins/zog"
 	"github.com/Oudwins/zog/parsers/zjson"
@@ -25,6 +30,36 @@ type execution struct {
 	pythonPath string
 	env        map[string]string
 	result     ExecResult
+}
+
+// matplotlibCacheFiles lists the pre-built matplotlib cache files to copy
+// into every sandbox (see ConfigPath.MatplotlibCache). It is read once.
+var matplotlibCacheFiles = sync.OnceValue(func() map[string]sandbox.ExecFilePath {
+	files := map[string]sandbox.ExecFilePath{}
+	if Config.Path.MatplotlibCache == "" {
+		return files
+	}
+	entries, err := os.ReadDir(Config.Path.MatplotlibCache)
+	if err != nil {
+		logger.Logger.Warn("handlers/python: failed to read matplotlib cache directory", "error", err, "path", Config.Path.MatplotlibCache)
+		return files
+	}
+	for _, entry := range entries {
+		if entry.Type().IsRegular() {
+			files[path.Join(matplotlibConfigDir, entry.Name())] = sandbox.ExecFilePath{
+				Path: filepath.Join(Config.Path.MatplotlibCache, entry.Name()),
+				Perm: 0644,
+			}
+		}
+	}
+	return files
+})
+
+// inputPaths returns the files to copy into every sandbox, plus extra.
+func inputPaths(extra map[string]sandbox.ExecFilePath) map[string]sandbox.ExecFilePath {
+	paths := maps.Clone(matplotlibCacheFiles())
+	maps.Copy(paths, extra)
+	return paths
 }
 
 func (h *Handler) execute(c fiber.Ctx) error {
@@ -87,10 +122,11 @@ func newExecution(data ExecData) *execution {
 		e.result.UnitSets[i] = make([]ExecResultTest, len(set.Cases))
 	}
 
+	e.env = maps.Clone(sandboxEnv)
 	if data.ColoredDiagnostics {
-		e.env = map[string]string{"PYTHON_COLORS": "1", "PY_COLORS": "1", "FORCE_COLOR": "1", "PY_FORCE_COLOR": "1"}
+		maps.Copy(e.env, map[string]string{"PYTHON_COLORS": "1", "PY_COLORS": "1", "FORCE_COLOR": "1", "PY_FORCE_COLOR": "1"})
 	} else {
-		e.env = map[string]string{"PYTHON_COLORS": "0", "PY_COLORS": "0", "NO_COLOR": "1"}
+		maps.Copy(e.env, map[string]string{"PYTHON_COLORS": "0", "PY_COLORS": "0", "NO_COLOR": "1"})
 	}
 	return e
 }

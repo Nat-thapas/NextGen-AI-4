@@ -83,16 +83,13 @@ func (e *execution) runBatch(
 	inputFiles["submission.py"] = sandbox.ExecFileContent{Content: []byte(e.data.Submission), Perm: 0644}
 	inputFiles["config.json"] = sandbox.ExecFileContent{Content: configJSON, Perm: 0644}
 
-	inputPaths := maps.Clone(paths)
-	if inputPaths == nil {
-		inputPaths = map[string]sandbox.ExecFilePath{}
-	}
-	inputPaths["runner.py"] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
+	runnerPaths := inputPaths(paths)
+	runnerPaths["runner.py"] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
 
 	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "runner.py"}, sandbox.ExecOptions{
 		Env:               e.env,
 		InputFileContents: inputFiles,
-		InputFilePaths:    inputPaths,
+		InputFilePaths:    runnerPaths,
 		OutputFilePaths:   outputFiles,
 		Limit:             toSandboxLimit(setLimit),
 	})
@@ -108,7 +105,7 @@ func (e *execution) runBatch(
 	// unfinished cases have no metadata. When that was because the batch hit
 	// its set-level limit, report that limit; otherwise (the runner crashed,
 	// or was killed by a case) it's an internal error.
-	unfinishedStatus := classify(res.Metadata, 0, setLimit)
+	unfinishedStatus := classify(res.Metadata, nil, setLimit)
 	if unfinishedStatus == StatusOK || unfinishedStatus == StatusRE {
 		unfinishedStatus = StatusIE
 	}
@@ -124,7 +121,7 @@ func (e *execution) runBatch(
 			outcomes[i] = caseOutcome{Output: output, Status: unfinishedStatus}
 			continue
 		}
-		outcomes[i] = caseOutcome{Output: output, Meta: meta, Status: classify(meta, len(output), c.Limit)}
+		outcomes[i] = caseOutcome{Output: output, Meta: meta, Status: classify(meta, output, c.Limit)}
 	}
 
 	return outcomes, nil

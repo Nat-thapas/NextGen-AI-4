@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"path/filepath"
+	"strings"
 	"time"
 
 	"nextgen-ai-executor/executor/src/utils/env"
@@ -14,6 +15,9 @@ type ConfigConcurrency struct {
 type ConfigPath struct {
 	Isolate   string
 	BoxesRoot string
+	// ExtraDirs are extra isolate directory rules (passed as --dir=<rule>),
+	// e.g. "/etc" or "/opt/data=/srv/data:maybe".
+	ExtraDirs []string
 	Temp      string
 	Metadata  string
 	Stdin     string
@@ -46,6 +50,7 @@ var Config = ConfigType{
 	Path: ConfigPath{
 		Isolate:   env.GetEnvWithDefault("ISOLATE_PATH", "/usr/local/bin/isolate"),
 		BoxesRoot: env.GetEnvWithDefault("ISOLATE_BOXES_ROOT", "/var/local/lib/isolate/"),
+		ExtraDirs: splitList(env.GetEnvWithDefault("ISOLATE_EXTRA_DIRS", "")),
 		Temp:      env.GetEnvWithDefault("TEMP_PATH", "/tmp/nextgen-ai-executor"),
 		Metadata:  filepath.Join(env.GetEnvWithDefault("TEMP_PATH", "/tmp/nextgen-ai-executor"), "__metadata__"),
 		Stdin:     "__stdin__",
@@ -61,4 +66,15 @@ var Config = ConfigType{
 		},
 		WallDefault: 300 * time.Second,
 	},
+}
+
+// splitList splits a comma-separated list, dropping empty entries.
+func splitList(value string) []string {
+	var items []string
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }

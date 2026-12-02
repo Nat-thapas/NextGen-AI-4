@@ -100,7 +100,7 @@ func run(m *testing.M) int {
 		"submission": "import pytest_jsonreport",
 		"stdio_sets": []any{map[string]any{"isolation_level": "high", "cases": []any{map[string]any{}}}},
 	})
-	lowAvailable = res.Outputs[0][0].Status == "OK"
+	lowAvailable = res.StdioSets[0][0].Status == "OK"
 	if !lowAvailable {
 		fmt.Println("note: pytest-json-report is not importable inside the sandbox; low-isolation unit tests will be skipped")
 	}
@@ -187,8 +187,8 @@ type caseResult struct {
 }
 
 type response struct {
-	Outputs [][]caseResult `json:"stdio_sets"`
-	Tests   [][]caseResult `json:"unit_sets"`
+	StdioSets [][]caseResult `json:"stdio_sets"`
+	UnitSets  [][]caseResult `json:"unit_sets"`
 }
 
 func post(t testing.TB, s *server, path string, body any) (int, []byte) {
@@ -389,9 +389,9 @@ func TestStdio(t *testing.T) {
 			for _, tc := range tests {
 				t.Run(tc.name, func(t *testing.T) {
 					res := mustExecute(t, defaultServer, stdioRequest(tc.submission, level, nil, tc.c))
-					expectStatus(t, res.Outputs[0][0], tc.status)
+					expectStatus(t, res.StdioSets[0][0], tc.status)
 					if tc.check != nil {
-						tc.check(t, res.Outputs[0][0])
+						tc.check(t, res.StdioSets[0][0])
 					}
 				})
 			}
@@ -408,7 +408,7 @@ func TestStdioCaseOrder(t *testing.T) {
 		t.Run(level, func(t *testing.T) {
 			res := mustExecute(t, defaultServer, stdioRequest("print(int(input()) * 2)", level,
 				map[string]any{"time": map[string]any{"cpu": 15}}, cases...))
-			for i, r := range res.Outputs[0] {
+			for i, r := range res.StdioSets[0] {
 				if r.Status != "OK" || r.Output != fmt.Sprintf("%d\n", i*2) {
 					t.Fatalf("case %d: %+v", i, r)
 				}
@@ -424,7 +424,7 @@ func TestStdioMediumBatchLimit(t *testing.T) {
 	res := mustExecute(t, defaultServer, stdioRequest("while True:\n    pass", "medium",
 		map[string]any{"time": map[string]any{"cpu": 1, "wall": 3}},
 		withLimit(input(""), caseLimit), withLimit(input(""), caseLimit)))
-	for i, r := range res.Outputs[0] {
+	for i, r := range res.StdioSets[0] {
 		t.Run(fmt.Sprint(i), func(t *testing.T) { expectStatus(t, r, "TLE") })
 	}
 }
@@ -443,12 +443,12 @@ func TestUnit(t *testing.T) {
 					script("assert submission.add(1, 2) == 3"),
 					script("assert submission.add(1, 2) == 4"),
 				))
-				expectStatus(t, res.Tests[0][0], "OK")
-				expectPassed(t, res.Tests[0][0], true)
-				expectStatus(t, res.Tests[0][1], "RE")
-				expectPassed(t, res.Tests[0][1], false)
-				if !strings.Contains(res.Tests[0][1].Output, "assert 3 == 4") {
-					t.Errorf("expected assertion introspection in output:\n%s", res.Tests[0][1].Output)
+				expectStatus(t, res.UnitSets[0][0], "OK")
+				expectPassed(t, res.UnitSets[0][0], true)
+				expectStatus(t, res.UnitSets[0][1], "RE")
+				expectPassed(t, res.UnitSets[0][1], false)
+				if !strings.Contains(res.UnitSets[0][1].Output, "assert 3 == 4") {
+					t.Errorf("expected assertion introspection in output:\n%s", res.UnitSets[0][1].Output)
 				}
 			})
 
@@ -458,27 +458,27 @@ func TestUnit(t *testing.T) {
 					script("assert (("),
 					script("assert submission.add(2, 2) == 4"),
 				))
-				expectStatus(t, res.Tests[0][0], "OK")
-				expectStatus(t, res.Tests[0][1], "RE")
-				expectPassed(t, res.Tests[0][1], false)
-				if !strings.Contains(res.Tests[0][1].Output, "SyntaxError") {
-					t.Errorf("expected SyntaxError in output:\n%s", res.Tests[0][1].Output)
+				expectStatus(t, res.UnitSets[0][0], "OK")
+				expectStatus(t, res.UnitSets[0][1], "RE")
+				expectPassed(t, res.UnitSets[0][1], false)
+				if !strings.Contains(res.UnitSets[0][1].Output, "SyntaxError") {
+					t.Errorf("expected SyntaxError in output:\n%s", res.UnitSets[0][1].Output)
 				}
-				expectStatus(t, res.Tests[0][2], "OK")
+				expectStatus(t, res.UnitSets[0][2], "OK")
 			})
 
 			t.Run("multi-line string literal preserved", func(t *testing.T) {
 				res := mustExecute(t, defaultServer, unitRequest(submission, level, nil,
 					script("s = \"\"\"a\nb\"\"\"\nassert s == 'a\\nb', repr(s)"),
 				))
-				expectStatus(t, res.Tests[0][0], "OK")
+				expectStatus(t, res.UnitSets[0][0], "OK")
 			})
 
 			t.Run("script can use locals, loops and helpers", func(t *testing.T) {
 				res := mustExecute(t, defaultServer, unitRequest(submission, level, nil,
 					script("def check(x):\n    return submission.add(x, x) == 2 * x\n\nfor i in range(5):\n    assert check(i)"),
 				))
-				expectStatus(t, res.Tests[0][0], "OK")
+				expectStatus(t, res.UnitSets[0][0], "OK")
 			})
 
 			t.Run("submission syntax error", func(t *testing.T) {
@@ -486,7 +486,7 @@ func TestUnit(t *testing.T) {
 					script("assert submission.add(1, 2) == 3"),
 					script("assert True"),
 				))
-				for i, r := range res.Tests[0] {
+				for i, r := range res.UnitSets[0] {
 					expectStatus(t, r, "RE")
 					expectPassed(t, r, false)
 					if i == 0 && !strings.Contains(r.Output, "SyntaxError") {
@@ -505,9 +505,9 @@ func TestUnit(t *testing.T) {
 					slow = withLimit(slow, map[string]any{"time": map[string]any{"cpu": 0.5}})
 				}
 				res := mustExecute(t, defaultServer, unitRequest(submission, level, setLimit, fast, slow))
-				expectStatus(t, res.Tests[0][1], "TLE")
+				expectStatus(t, res.UnitSets[0][1], "TLE")
 				if level != "low" { // low runs everything in one process, so the whole set is TLE
-					expectStatus(t, res.Tests[0][0], "OK")
+					expectStatus(t, res.UnitSets[0][0], "OK")
 				}
 			})
 		})
@@ -527,7 +527,7 @@ func TestUnitCaseOrder(t *testing.T) {
 			}
 			res := mustExecute(t, defaultServer, unitRequest("", level,
 				map[string]any{"time": map[string]any{"cpu": 15}}, cases...))
-			for i, r := range res.Tests[0] {
+			for i, r := range res.UnitSets[0] {
 				if r.Passed == nil || *r.Passed != (i%2 == 0) {
 					t.Fatalf("case %d: %+v", i, r)
 				}
@@ -564,7 +564,7 @@ func TestBoxWaitTimeout(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		res := mustExecute(t, s, stdioRequest("print('ok')", "high", nil, input("")))
-		expectStatus(t, res.Outputs[0][0], "OK")
+		expectStatus(t, res.StdioSets[0][0], "OK")
 	})
 	wg.Wait()
 }
@@ -632,5 +632,191 @@ func TestGracefulShutdown(t *testing.T) {
 				t.Errorf("expected clean shutdown; log:\n%s", s.log.String())
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Scientific Python packages
+
+// scientificLimit gives enough CPU time to import the heavier libraries
+// (torchvision takes ~2 s of CPU time just to import).
+var scientificLimit = map[string]any{"time": map[string]any{"cpu": 10}}
+
+var scientificPrograms = []struct {
+	name    string
+	program string
+	want    string // expected output
+}{
+	{"numpy", `
+import numpy as np
+a = np.arange(6, dtype=float).reshape(2, 3)
+print(a @ a.T)
+print(np.linalg.solve([[3, 1], [1, 2]], [9, 8]))
+`, "[[ 5. 14.]\n [14. 50.]]\n[2. 3.]\n"},
+	{"pandas", `
+import pandas as pd
+df = pd.DataFrame({"team": ["a", "b", "a", "b"], "score": [1, 2, 3, 4]})
+print(df.groupby("team")["score"].sum().to_dict())
+`, "{'a': 4, 'b': 6}\n"},
+	{"scipy", `
+from scipy import optimize, sparse
+res = optimize.minimize_scalar(lambda x: (x - 2) ** 2)
+print(round(res.x, 4))
+print(sparse.identity(3).nnz)
+`, "2.0\n3\n"},
+	{"scikit-learn", `
+from sklearn.datasets import load_iris
+from sklearn.linear_model import LogisticRegression
+X, y = load_iris(return_X_y=True)
+model = LogisticRegression(max_iter=500).fit(X, y)
+print(model.score(X, y) > 0.95)
+`, "True\n"},
+	{"opencv", `
+import cv2
+import numpy as np
+img = np.zeros((32, 32, 3), dtype=np.uint8)
+cv2.rectangle(img, (8, 8), (23, 23), (255, 255, 255), -1)
+gray = cv2.cvtColor(cv2.GaussianBlur(img, (5, 5), 0), cv2.COLOR_BGR2GRAY)
+ok, png = cv2.imencode(".png", gray)
+print(gray.shape, ok, png.size > 0)
+`, "(32, 32) True True\n"},
+	{"matplotlib", `
+import io
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots()
+ax.plot([1, 2, 3], [1, 4, 9])
+buf = io.BytesIO()
+fig.savefig(buf, format="png")
+fig.savefig("plot.png")
+print(buf.getvalue()[:4] == b"\x89PNG")
+`, "True\n"},
+	{"torch", `
+import torch
+torch.manual_seed(0)
+x = torch.linspace(-1, 1, 64).unsqueeze(1)
+y = 3 * x + 1
+model = torch.nn.Linear(1, 1)
+opt = torch.optim.SGD(model.parameters(), lr=0.5)
+for _ in range(200):
+    opt.zero_grad()
+    loss = torch.nn.functional.mse_loss(model(x), y)
+    loss.backward()
+    opt.step()
+print(round(model.weight.item(), 2), round(model.bias.item(), 2))
+`, "3.0 1.0\n"},
+	{"torchvision", `
+import torch
+import torchvision
+from torchvision.transforms import v2
+model = torchvision.models.resnet18(weights=None, num_classes=10).eval()
+img = v2.Resize((64, 64))(torch.rand(3, 100, 120))
+with torch.no_grad():
+    out = model(img.unsqueeze(0))
+print(tuple(out.shape))
+`, "(1, 10)\n"},
+}
+
+// requireScientific checks whether the scientific packages can be
+// imported inside the sandbox, skipping the test if not.
+func requireScientific(t *testing.T) {
+	t.Helper()
+	scientificOnce.Do(func() {
+		res := mustExecute(t, defaultServer, stdioRequest(
+			"import numpy, pandas, scipy, sklearn, cv2, matplotlib, torch, torchvision", "high", nil,
+			withLimit(input(""), scientificLimit)))
+		scientificErr = ""
+		if r := res.StdioSets[0][0]; r.Status != "OK" {
+			scientificErr = r.Status + ": " + r.Output
+		}
+	})
+	if scientificErr != "" {
+		t.Skipf("scientific packages not usable inside the sandbox: %s", scientificErr)
+	}
+}
+
+var (
+	scientificOnce sync.Once
+	scientificErr  string
+)
+
+func TestScientificStdio(t *testing.T) {
+	requireScientific(t)
+	for _, level := range []string{"medium", "high"} {
+		t.Run(level, func(t *testing.T) {
+			t.Parallel()
+			// One set per program, all in one request. The submission runs
+			// whatever program it is given on stdin.
+			sets := make([]any, len(scientificPrograms))
+			for i, p := range scientificPrograms {
+				sets[i] = map[string]any{
+					"isolation_level": level,
+					"limit":           map[string]any{"time": map[string]any{"cpu": 15}},
+					"cases":           []any{withLimit(input(p.program), scientificLimit)},
+				}
+			}
+			body := map[string]any{"version": pythonVersion, "submission": "import sys\nexec(sys.stdin.read())", "stdio_sets": sets}
+			res := mustExecute(t, defaultServer, body)
+			for i, p := range scientificPrograms {
+				t.Run(p.name, func(t *testing.T) {
+					r := res.StdioSets[i][0]
+					expectStatus(t, r, "OK")
+					if r.Status == "OK" && r.Output != p.want {
+						t.Errorf("output = %q, want %q", r.Output, p.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestScientificUnit(t *testing.T) {
+	requireScientific(t)
+	submission := `
+import numpy as np
+import torch
+
+def normalize(v):
+    v = np.asarray(v, dtype=float)
+    return v / np.linalg.norm(v)
+
+def relu(t):
+    return torch.clamp(t, min=0)
+`
+	for _, level := range []string{"low", "medium", "high"} {
+		t.Run(level, func(t *testing.T) {
+			if level == "low" && !lowAvailable {
+				t.Skip("pytest-json-report not available inside the sandbox")
+			}
+			t.Parallel()
+			res := mustExecute(t, defaultServer, unitRequest(submission, level,
+				map[string]any{"time": map[string]any{"cpu": 15}},
+				withLimit(script("import numpy as np\nassert np.allclose(submission.normalize([3, 4]), [0.6, 0.8])"), scientificLimit),
+				withLimit(script("import torch\nassert torch.equal(submission.relu(torch.tensor([-1.0, 2.0])), torch.tensor([0.0, 2.0]))"), scientificLimit),
+				withLimit(script("import numpy as np\nassert np.allclose(submission.normalize([1, 0]), [0, 1])"), scientificLimit),
+			))
+			expectStatus(t, res.UnitSets[0][0], "OK")
+			expectStatus(t, res.UnitSets[0][1], "OK")
+			expectStatus(t, res.UnitSets[0][2], "RE")
+			expectPassed(t, res.UnitSets[0][2], false)
+		})
+	}
+}
+
+// Allocation failures under the address-space limit are reported as MLE.
+func TestScientificMemoryLimit(t *testing.T) {
+	requireScientific(t)
+	limit := map[string]any{"time": map[string]any{"cpu": 10}, "memory": 1024 * 1024 * 1024}
+	programs := map[string]string{
+		"numpy": "import numpy as np\nnp.ones(512 * 1024 * 1024)", // 4 GiB
+		"torch": "import torch\ntorch.ones(512 * 1024 * 1024)",    // 2 GiB
+	}
+	for _, level := range []string{"medium", "high"} {
+		for name, program := range programs {
+			t.Run(level+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				res := mustExecute(t, defaultServer, stdioRequest(program, level, nil, withLimit(input(""), limit)))
+				expectStatus(t, res.StdioSets[0][0], "MLE")
+			})
+		}
 	}
 }

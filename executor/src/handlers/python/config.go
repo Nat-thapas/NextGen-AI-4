@@ -11,7 +11,16 @@ type ConfigPath struct {
 	BatchRunner       string
 	UnitTestModule    string
 	UnitColorConfTest string
+	// MatplotlibCache is an optional directory with a pre-built matplotlib
+	// font cache (fontlist-*.json). Its files are copied into every sandbox's
+	// MPLCONFIGDIR. Without it, matplotlib rebuilds the cache on every run,
+	// which is slow and starts a thread (failing under a 1-process limit).
+	MatplotlibCache string
 }
+
+// Memory limits are address-space limits (RLIMIT_AS), not limits on actual
+// memory use. Libraries such as numpy and torch reserve far more address space
+// than they use (importing torchvision reserves ~1 GiB), hence the high values.
 
 type ConfigLimitModes struct {
 	Isolated ExecLimit // a single case (high isolation, or one case of a medium batch)
@@ -43,12 +52,37 @@ type ConfigType struct {
 
 const mib = 1024 * 1024
 
+// matplotlibConfigDir is matplotlib's config directory, relative to the box.
+const matplotlibConfigDir = ".config/matplotlib"
+
+// sandboxEnv is set for every program run in the sandbox.
+var sandboxEnv = map[string]string{
+	// Math libraries start one thread per CPU by default. Threads count
+	// towards the process limit, and idle worker threads spin and burn CPU
+	// time, so keep them single-threaded.
+	"OMP_NUM_THREADS":        "1",
+	"OPENBLAS_NUM_THREADS":   "1",
+	"MKL_NUM_THREADS":        "1",
+	"NUMEXPR_NUM_THREADS":    "1",
+	"VECLIB_MAXIMUM_THREADS": "1",
+	"BLIS_NUM_THREADS":       "1",
+	"OPENCV_FOR_THREADS_NUM": "1", // OpenCV's own thread pool (pip wheels; TBB builds ignore it)
+	// The sandbox has no home directory by default; /box is the writable
+	// working directory. matplotlib needs a writable config/cache directory
+	// (pre-populated from ConfigPath.MatplotlibCache) and a non-interactive
+	// backend.
+	"HOME":         "/box",
+	"MPLBACKEND":   "Agg",
+	"MPLCONFIGDIR": "/box/" + matplotlibConfigDir,
+}
+
 var Config = ConfigType{
 	Path: ConfigPath{
 		Python:            env.GetEnvWithDefault("PYTHON_PATH", "/usr/bin/python{version}"),
 		BatchRunner:       env.GetEnvWithDefault("PYTHON_BATCH_RUNNER_SCRIPT", "./helpers/python/batch_runner.py"),
 		UnitTestModule:    env.GetEnvWithDefault("PYTHON_UNIT_TEST_MODULE_SCRIPT", "./helpers/python/unit_test_module.py"),
 		UnitColorConfTest: env.GetEnvWithDefault("PYTHON_UNIT_COLOR_CONFTEST_SCRIPT", "./helpers/python/unit_color_conftest.py"),
+		MatplotlibCache:   env.GetEnvWithDefault("PYTHON_MATPLOTLIB_CACHE_DIR", ""),
 	},
 	Versions:       strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.12"), ","),
 	BatchSize:      64,
@@ -60,14 +94,14 @@ var Config = ConfigType{
 				Isolated: ExecLimit{
 					Processes:  1,
 					Time:       ExecLimitTime{CPU: 1, Wall: 0}, // Wall 0 = auto
-					Memory:     32 * mib,
+					Memory:     2048 * mib,
 					OutputSize: 1 * mib,
-					OpenFiles:  4,
+					OpenFiles:  16,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
 					Time:       ExecLimitTime{CPU: 5, Wall: 0},
-					Memory:     128 * mib,
+					Memory:     2048 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
 				},
@@ -76,14 +110,14 @@ var Config = ConfigType{
 				Isolated: ExecLimit{
 					Processes:  4,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
-					Memory:     256 * mib,
+					Memory:     8192 * mib,
 					OutputSize: 16 * mib,
-					OpenFiles:  16,
+					OpenFiles:  64,
 				},
 				Batch: ExecLimit{
 					Processes:  256,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
-					Memory:     256 * mib,
+					Memory:     8192 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  1024,
 				},
@@ -94,14 +128,14 @@ var Config = ConfigType{
 				Isolated: ExecLimit{
 					Processes:  1,
 					Time:       ExecLimitTime{CPU: 1, Wall: 0},
-					Memory:     128 * mib, // pytest alone needs ~40 MiB RSS and more address space
+					Memory:     2048 * mib,
 					OutputSize: 1 * mib,
-					OpenFiles:  12,
+					OpenFiles:  32,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
 					Time:       ExecLimitTime{CPU: 5, Wall: 0},
-					Memory:     128 * mib,
+					Memory:     2048 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
 				},
@@ -110,14 +144,14 @@ var Config = ConfigType{
 				Isolated: ExecLimit{
 					Processes:  4,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
-					Memory:     256 * mib,
+					Memory:     8192 * mib,
 					OutputSize: 16 * mib,
-					OpenFiles:  16,
+					OpenFiles:  64,
 				},
 				Batch: ExecLimit{
 					Processes:  256,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
-					Memory:     256 * mib,
+					Memory:     8192 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  1024,
 				},

@@ -19,7 +19,8 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, c
 		InputFileContents: map[string]sandbox.ExecFileContent{
 			"submission.py": {Content: []byte(e.data.Submission), Perm: 0644},
 		},
-		Limit: toSandboxLimit(limit),
+		InputFilePaths: inputPaths(nil),
+		Limit:          toSandboxLimit(limit),
 	})
 	if err != nil {
 		if isFatal(ctx, err) {
@@ -32,7 +33,7 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, c
 
 	e.result.StdioSets[setIdx][caseIdx] = ExecResultOutput{
 		Output:     string(res.Output),
-		Status:     classify(res.Metadata, len(res.Output), limit),
+		Status:     classify(res.Metadata, res.Output, limit),
 		ExitCode:   res.Metadata.ExitCode,
 		ExitSignal: res.Metadata.ExitSignal,
 		Time:       res.Metadata.Time.CPU.Seconds(),

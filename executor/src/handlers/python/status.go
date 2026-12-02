@@ -1,6 +1,7 @@
 package python
 
 import (
+	"bytes"
 	"time"
 
 	"nextgen-ai-executor/executor/src/sandbox"
@@ -19,10 +20,17 @@ const (
 // metadata, the length of its output and the limits it ran with.
 //
 // Limits are enforced by the OS (rlimits), so a program that hits one usually
-// just fails (e.g. Python raises MemoryError). The memory and output checks
-// are therefore heuristics: a failed run that came close to its memory limit
-// is MLE, and a failed run whose output reached its output limit is OLE.
-func classify(meta sandbox.ExecResultMeta, outputLen int, limit ExecLimit) string {
+// just fails. The memory and output checks are therefore heuristics:
+//
+//   - MLE: a failed run whose output shows an allocation failure (see
+//     outputShowsMemoryError), or that came close to its memory limit. The
+//     memory limit is an address-space limit, so allocations usually fail long
+//     before the measured memory (RSS) gets near it.
+//   - OLE: a failed run whose output reached its output limit.
+//
+// output is the program's output, used for the OLE and MLE checks; pass nil
+// when it can't be attributed to a single case.
+func classify(meta sandbox.ExecResultMeta, output []byte, limit ExecLimit) string {
 	memoryThreshold := min(limit.Memory*8/10, limit.Memory-2*mib)
 	failed := meta.ExitCode != 0
 
@@ -33,15 +41,41 @@ func classify(meta sandbox.ExecResultMeta, outputLen int, limit ExecLimit) strin
 		(limit.Time.CPU > 0 && meta.Time.CPU.Seconds() > limit.Time.CPU) ||
 		(limit.Time.Wall > 0 && meta.Time.Wall.Seconds() > limit.Time.Wall):
 		return StatusTLE
-	case limit.Memory > 0 && (meta.Memory > limit.Memory || failed && meta.Memory > memoryThreshold):
+	case limit.Memory > 0 && (meta.Memory > limit.Memory || failed && (meta.Memory > memoryThreshold || outputShowsMemoryError(output))):
 		return StatusMLE
-	case limit.OutputSize > 0 && failed && outputLen >= limit.OutputSize:
+	case limit.OutputSize > 0 && failed && len(output) >= limit.OutputSize:
 		return StatusOLE
 	case meta.ExitSignal != 0 || failed:
 		return StatusRE
 	default:
 		return StatusOK
 	}
+}
+
+// memoryErrorMarkers are messages printed when an allocation fails.
+var memoryErrorMarkers = [][]byte{
+	[]byte("MemoryError"),               // Python, and numpy's _ArrayMemoryError
+	[]byte("can't allocate memory"),     // torch: "DefaultCPUAllocator: can't allocate memory"
+	[]byte("Cannot allocate memory"),    // ENOMEM from the OS
+	[]byte("Insufficient memory"),       // OpenCV: "Failed to allocate ... Insufficient memory"
+	[]byte("std::bad_alloc"),            // C++ extensions
+	[]byte("failed to allocate memory"), // misc native libraries
+}
+
+// outputShowsMemoryError reports whether the end of output mentions an
+// allocation failure. Only the tail is checked, since that's where the
+// fatal error of a crashed program is printed.
+func outputShowsMemoryError(output []byte) bool {
+	const tailSize = 4096
+	if len(output) > tailSize {
+		output = output[len(output)-tailSize:]
+	}
+	for _, marker := range memoryErrorMarkers {
+		if bytes.Contains(output, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // withAutoWall fills in the automatic wall-clock limit when none was given:
