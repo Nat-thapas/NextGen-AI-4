@@ -22,7 +22,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/executor ./src
 FROM debian:trixie-slim
 
 # isolate from its official Debian repository (https://github.com/ioi/isolate).
-# The repository only provides amd64 packages.
+# This project targets amd64 only. The repository also publishes arm64
+# packages, but this image hasn't been built or tested on arm64.
 ADD --checksum=sha256:da9e84892eb3918976b024e2df60395a230b1f95ee4dfdf0457cec441fddf353 \
     https://www.ucw.cz/isolate/debian/signing-key.asc /etc/apt/keyrings/isolate.asc
 RUN chmod 644 /etc/apt/keyrings/isolate.asc \

@@ -10,8 +10,12 @@ The image (`Dockerfile` in the repository root) contains:
   torch and torchvision (plus pytest and pytest-json-report for unit tests);
 - a pre-built matplotlib font cache (`/opt/executor/matplotlib-cache`).
 
-The image is **amd64-only**, because isolate's Debian repository only has amd64
-packages. It is about 2.7 GB, mostly torch.
+The image is built and tested for **amd64 only**. isolate's Debian repository
+also publishes arm64 packages, so an arm64 build should be possible, but
+it is untested (the repository's `Release` file only lists amd64, and
+`docker/seccomp.json` is generated for amd64; regenerate it with `ARCH` and
+`SECCOMP_ARCHES` changed in `generate_seccomp.py`). The image is about 2.7 GB,
+mostly torch.
 
 `docker-compose.yml` in the repository root is a **local testing setup**:
 

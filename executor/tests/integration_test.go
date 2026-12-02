@@ -664,9 +664,8 @@ func TestGracefulShutdown(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Scientific Python packages
 
-// scientificLimit gives enough CPU time to import the heavier libraries
-// (torchvision takes ~2 s of CPU time just to import).
-var scientificLimit = map[string]any{"time": map[string]any{"cpu": 10}}
+// The scientific tests use the default limits on purpose: they must be
+// enough to use these packages without raising them.
 
 var scientificPrograms = []struct {
 	name    string
@@ -749,7 +748,7 @@ func requireScientific(t *testing.T) {
 	scientificOnce.Do(func() {
 		res := mustExecute(t, defaultServer, stdioRequest(
 			"import numpy, pandas, scipy, sklearn, cv2, matplotlib, torch, torchvision", "high", nil,
-			withLimit(input(""), scientificLimit)))
+			input("")))
 		scientificErr = ""
 		if r := res.StdioSets[0][0]; r.Status != "OK" {
 			scientificErr = r.Status + ": " + r.Output
@@ -776,8 +775,7 @@ func TestScientificStdio(t *testing.T) {
 			for i, p := range scientificPrograms {
 				sets[i] = map[string]any{
 					"isolation_level": level,
-					"limit":           map[string]any{"time": map[string]any{"cpu": 15}},
-					"cases":           []any{withLimit(input(p.program), scientificLimit)},
+					"cases":           []any{input(p.program)},
 				}
 			}
 			body := map[string]any{"version": pythonVersion, "submission": "import sys\nexec(sys.stdin.read())", "stdio_sets": sets}
@@ -814,11 +812,10 @@ def relu(t):
 				t.Skip("pytest-json-report not available inside the sandbox")
 			}
 			t.Parallel()
-			res := mustExecute(t, defaultServer, unitRequest(submission, level,
-				map[string]any{"time": map[string]any{"cpu": 15}},
-				withLimit(script("import numpy as np\nassert np.allclose(submission.normalize([3, 4]), [0.6, 0.8])"), scientificLimit),
-				withLimit(script("import torch\nassert torch.equal(submission.relu(torch.tensor([-1.0, 2.0])), torch.tensor([0.0, 2.0]))"), scientificLimit),
-				withLimit(script("import numpy as np\nassert np.allclose(submission.normalize([1, 0]), [0, 1])"), scientificLimit),
+			res := mustExecute(t, defaultServer, unitRequest(submission, level, nil,
+				script("import numpy as np\nassert np.allclose(submission.normalize([3, 4]), [0.6, 0.8])"),
+				script("import torch\nassert torch.equal(submission.relu(torch.tensor([-1.0, 2.0])), torch.tensor([0.0, 2.0]))"),
+				script("import numpy as np\nassert np.allclose(submission.normalize([1, 0]), [0, 1])"),
 			))
 			expectStatus(t, res.UnitSets[0][0], "OK")
 			expectStatus(t, res.UnitSets[0][1], "OK")
@@ -828,10 +825,27 @@ def relu(t):
 	}
 }
 
+// A full medium batch of torch programs, all competing for the CPU, must
+// fit in the default case and set limits.
+func TestScientificFullBatch(t *testing.T) {
+	requireScientific(t)
+	cases := make([]map[string]any, 64)
+	for i := range cases {
+		cases[i] = input(fmt.Sprintf("import torch\nprint(int(torch.tensor([%d, 1]).sum()))", i))
+	}
+	res := mustExecute(t, defaultServer, stdioRequest("import sys\nexec(sys.stdin.read())", "medium", nil, cases...))
+	for i, r := range res.StdioSets[0] {
+		expectStatus(t, r, "OK")
+		if want := fmt.Sprintf("%d\n", i+1); r.Status == "OK" && r.Output != want {
+			t.Errorf("case %d: output = %q, want %q", i, r.Output, want)
+		}
+	}
+}
+
 // Allocation failures under the address-space limit are reported as MLE.
 func TestScientificMemoryLimit(t *testing.T) {
 	requireScientific(t)
-	limit := map[string]any{"time": map[string]any{"cpu": 10}, "memory": 1024 * 1024 * 1024}
+	limit := map[string]any{"memory": 1024 * 1024 * 1024}
 	programs := map[string]string{
 		"numpy": "import numpy as np\nnp.ones(512 * 1024 * 1024)", // 4 GiB
 		"torch": "import torch\ntorch.ones(512 * 1024 * 1024)",    // 2 GiB

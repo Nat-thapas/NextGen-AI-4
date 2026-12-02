@@ -13,7 +13,7 @@ services:
   executor:
     build: .
     image: nextgen-ai-executor:dev
-    platform: linux/amd64 # isolate's Debian repository is amd64-only
+    platform: linux/amd64 # the only platform this image is built and tested for
     ports:
       - "127.0.0.1:6173:6173"
     environment:

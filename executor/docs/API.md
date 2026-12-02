@@ -126,7 +126,7 @@ fields get the default for that context.
 ```jsonc
 {
   "time": {
-    "cpu": 1,           // CPU-time limit (user + system), seconds (float, > 0)
+    "cpu": 10,          // CPU-time limit (user + system), seconds (float, > 0)
     "wall": 0           // wall-clock limit, seconds (float, >= 0; 0 = auto)
   },
   "memory": 2147483648, // address-space limit, bytes (> 0)
@@ -156,30 +156,42 @@ fields get the default for that context.
 
 | Context | | `time.cpu` | `time.wall` | `memory` | `processes` | `open_files` | `output_size` |
 |---|---|---|---|---|---|---|---|
-| Stdio **case** | default | 1 s | auto | 2 GiB | 1 | 16 | 1 MiB |
+| Stdio **case** | default | 10 s | auto (40 s) | 2 GiB | 1 | 16 | 1 MiB |
 | | max | 15 s | 60 s | 8 GiB | 4 | 64 | 16 MiB |
-| Unit **case** | default | 1 s | auto | 2 GiB | 1 | 32 | 1 MiB |
+| Unit **case** | default | 10 s | auto (40 s) | 2 GiB | 1 | 32 | 1 MiB |
 | | max | 15 s | 60 s | 8 GiB | 4 | 64 | 16 MiB |
-| Stdio / unit **set (batch)** | default | 5 s | auto | 2 GiB | 128 | 512 | 4 MiB |
+| Stdio / unit **set (batch)** | default | 15 s | auto (60 s) | 2 GiB | 128 | 512 | 4 MiB |
 | | max | 15 s | 60 s | 8 GiB | 256 | 1024 | 16 MiB |
 
 These values are compiled in (`src/handlers/python/config.go`).
 
-**Heavy libraries need more CPU time than the 1 s default** just to import.
-Approximate CPU time to import, measured single-threaded:
+**The defaults are sized for the scientific packages**, so code using them
+runs without raising any limit. Importing them takes noticeable CPU time
+(measured single-threaded; more when many cases run in parallel):
 
 | Library | numpy | scipy | pandas | opencv | scikit-learn | torch | torchvision |
 |---|---|---|---|---|---|---|---|
 | CPU time | 0.07 s | 0.08 s | 0.3 s | 0.3 s | 0.7 s | 1.2 s | 2.2 s |
 
-Set `time.cpu` accordingly (e.g. 5–10 s for torch code). In `medium`, also
-raise the set-level limit, since every case in the batch imports the library.
+A full `medium` batch of 64 cases importing torchvision takes up to ~4.5 s of
+CPU time per case and ~11 s of wall time (24-core machine). The trade-off: a
+case stuck in an infinite loop runs for 10 s of CPU time (up to 40 s of wall
+time) before it gets `TLE`. Lower the limits in the request for faster
+feedback on code that doesn't need these packages.
 
 > In `medium`, a batch runs up to 64 cases **in parallel inside one sandbox**.
-> The set-level `limit` caps the whole batch, so make it generous enough for
-> every case in the batch together. If the batch as a whole hits its set-level
-> limit, the cases that hadn't finished get that status (`TLE`, `MLE` or
-> `OLE`). Cases that already finished keep their own results.
+> - The set-level `time.cpu` only counts the batch runner itself, not the
+>   cases. The set-level **wall** limit is what bounds the whole batch, so it
+>   must exceed the slowest case's run time, with all cases competing for the
+>   CPU.
+> - `memory` limits apply **per process**, so a batch can use up to 64 × the
+>   case's actual memory. Importing torch uses ~230 MiB and torchvision
+>   ~350 MiB, so a full batch of torchvision cases needs ~22 GiB of RAM.
+>   Size the server (and `CONCURRENT_EXEC_LIMIT`) for that, or use `high` for
+>   memory-heavy code.
+> - If the batch as a whole hits its set-level limit, the cases that hadn't
+>   finished get that status (`TLE`, `MLE` or `OLE`). Cases that already
+>   finished keep their own results.
 
 ---
 

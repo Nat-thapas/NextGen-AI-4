@@ -21,6 +21,12 @@ type ConfigPath struct {
 // Memory limits are address-space limits (RLIMIT_AS), not limits on actual
 // memory use. Libraries such as numpy and torch reserve far more address space
 // than they use (importing torchvision reserves ~1 GiB), hence the high values.
+//
+// Default CPU limits are high enough to import the scientific packages without
+// raising them: importing torchvision takes ~2.2 s of CPU time on its own and
+// up to ~5 s with a full medium batch competing for the CPU. In a medium batch
+// the set-level CPU limit only counts the batch runner itself, not the cases;
+// its wall limit (auto: 4 × CPU) is what bounds the whole batch.
 
 type ConfigLimitModes struct {
 	Isolated ExecLimit // a single case (high isolation, or one case of a medium batch)
@@ -93,14 +99,14 @@ var Config = ConfigType{
 			Default: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  1,
-					Time:       ExecLimitTime{CPU: 1, Wall: 0}, // Wall 0 = auto
+					Time:       ExecLimitTime{CPU: 10, Wall: 0}, // Wall 0 = auto
 					Memory:     2048 * mib,
 					OutputSize: 1 * mib,
 					OpenFiles:  16,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
-					Time:       ExecLimitTime{CPU: 5, Wall: 0},
+					Time:       ExecLimitTime{CPU: 15, Wall: 0},
 					Memory:     2048 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
@@ -127,14 +133,14 @@ var Config = ConfigType{
 			Default: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  1,
-					Time:       ExecLimitTime{CPU: 1, Wall: 0},
+					Time:       ExecLimitTime{CPU: 10, Wall: 0},
 					Memory:     2048 * mib,
 					OutputSize: 1 * mib,
 					OpenFiles:  32,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
-					Time:       ExecLimitTime{CPU: 5, Wall: 0},
+					Time:       ExecLimitTime{CPU: 15, Wall: 0},
 					Memory:     2048 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
