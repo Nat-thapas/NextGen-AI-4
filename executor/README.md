@@ -57,11 +57,11 @@ curl -s http://localhost:6173/python/execute \
 
 ```json
 {
-  "outputs": [[
+  "stdio_sets": [[
     { "output": "3\n",  "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.012, "memory": 9437184 },
     { "output": "42\n", "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.011, "memory": 9437184 }
   ]],
-  "tests": []
+  "unit_sets": []
 }
 ```
 

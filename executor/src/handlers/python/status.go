@@ -30,7 +30,7 @@ func classify(meta sandbox.ExecResultMeta, outputLen int, limit ExecLimit) strin
 	case meta.Status == "XX":
 		return StatusIE
 	case meta.Status == "TO" ||
-		(limit.Time.Real > 0 && meta.Time.Real.Seconds() > limit.Time.Real) ||
+		(limit.Time.CPU > 0 && meta.Time.CPU.Seconds() > limit.Time.CPU) ||
 		(limit.Time.Wall > 0 && meta.Time.Wall.Seconds() > limit.Time.Wall):
 		return StatusTLE
 	case limit.Memory > 0 && (meta.Memory > limit.Memory || failed && meta.Memory > memoryThreshold):
@@ -48,7 +48,7 @@ func classify(meta sandbox.ExecResultMeta, outputLen int, limit ExecLimit) strin
 // max(4 × CPU limit, CPU limit + 4 s).
 func withAutoWall(limit ExecLimit) ExecLimit {
 	if limit.Time.Wall == 0 {
-		limit.Time.Wall = max(limit.Time.Real*4, limit.Time.Real+4)
+		limit.Time.Wall = max(limit.Time.CPU*4, limit.Time.CPU+4)
 	}
 	return limit
 }
@@ -56,7 +56,7 @@ func withAutoWall(limit ExecLimit) ExecLimit {
 func toSandboxLimit(limit ExecLimit) sandbox.ExecLimit {
 	return sandbox.ExecLimit{
 		Time: sandbox.ExecLimitTime{
-			Real: time.Duration(limit.Time.Real * float64(time.Second)),
+			CPU:  time.Duration(limit.Time.CPU * float64(time.Second)),
 			Wall: time.Duration(limit.Time.Wall * float64(time.Second)),
 		},
 		Memory:     limit.Memory,

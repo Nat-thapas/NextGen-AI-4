@@ -35,7 +35,7 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, c
 		Status:     classify(res.Metadata, len(res.Output), limit),
 		ExitCode:   res.Metadata.ExitCode,
 		ExitSignal: res.Metadata.ExitSignal,
-		Time:       res.Metadata.Time.Real.Seconds(),
+		Time:       res.Metadata.Time.CPU.Seconds(),
 		Memory:     res.Metadata.Memory,
 	}
 	return nil
@@ -63,7 +63,7 @@ func (e *execution) runStdioBatch(ctx context.Context, setIdx int, set ExecStdio
 			Status:     o.Status,
 			ExitCode:   o.Meta.ExitCode,
 			ExitSignal: o.Meta.ExitSignal,
-			Time:       o.Meta.Time.Real.Seconds(),
+			Time:       o.Meta.Time.CPU.Seconds(),
 			Memory:     o.Meta.Memory,
 		}
 	}

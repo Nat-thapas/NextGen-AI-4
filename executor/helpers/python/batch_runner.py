@@ -36,7 +36,7 @@ CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
 
 class TimeLimit(typing.TypedDict):
-    real: float
+    cpu: float
     wall: float
 
 
@@ -250,7 +250,7 @@ def main() -> None:
             except (OSError, ValueError, IndexError):
                 cpu_time = 0.0  # couldn't read it; the wall-time check still applies
 
-            if cpu_time > limit["real"] or current_time - execution.start_time > limit["wall"]:
+            if cpu_time > limit["cpu"] or current_time - execution.start_time > limit["wall"]:
                 selector.unregister(execution.fd)
                 os.close(execution.fd)
                 os.kill(execution.pid, signal.SIGKILL)

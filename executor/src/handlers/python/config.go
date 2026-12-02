@@ -59,14 +59,14 @@ var Config = ConfigType{
 			Default: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  1,
-					Time:       ExecLimitTime{Real: 1, Wall: 0}, // Wall 0 = auto
+					Time:       ExecLimitTime{CPU: 1, Wall: 0}, // Wall 0 = auto
 					Memory:     32 * mib,
 					OutputSize: 1 * mib,
 					OpenFiles:  4,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
-					Time:       ExecLimitTime{Real: 5, Wall: 0},
+					Time:       ExecLimitTime{CPU: 5, Wall: 0},
 					Memory:     128 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
@@ -75,14 +75,14 @@ var Config = ConfigType{
 			Max: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  4,
-					Time:       ExecLimitTime{Real: 15, Wall: 60},
+					Time:       ExecLimitTime{CPU: 15, Wall: 60},
 					Memory:     256 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  16,
 				},
 				Batch: ExecLimit{
 					Processes:  256,
-					Time:       ExecLimitTime{Real: 15, Wall: 60},
+					Time:       ExecLimitTime{CPU: 15, Wall: 60},
 					Memory:     256 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  1024,
@@ -93,14 +93,14 @@ var Config = ConfigType{
 			Default: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  1,
-					Time:       ExecLimitTime{Real: 1, Wall: 0},
+					Time:       ExecLimitTime{CPU: 1, Wall: 0},
 					Memory:     128 * mib, // pytest alone needs ~40 MiB RSS and more address space
 					OutputSize: 1 * mib,
 					OpenFiles:  12,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
-					Time:       ExecLimitTime{Real: 5, Wall: 0},
+					Time:       ExecLimitTime{CPU: 5, Wall: 0},
 					Memory:     128 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
@@ -109,14 +109,14 @@ var Config = ConfigType{
 			Max: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  4,
-					Time:       ExecLimitTime{Real: 15, Wall: 60},
+					Time:       ExecLimitTime{CPU: 15, Wall: 60},
 					Memory:     256 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  16,
 				},
 				Batch: ExecLimit{
 					Processes:  256,
-					Time:       ExecLimitTime{Real: 15, Wall: 60},
+					Time:       ExecLimitTime{CPU: 15, Wall: 60},
 					Memory:     256 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  1024,

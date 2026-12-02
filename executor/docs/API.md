@@ -126,7 +126,7 @@ fields get the default for that context.
 ```jsonc
 {
   "time": {
-    "real": 1,          // CPU-time limit, seconds (float, > 0)
+    "cpu": 1,           // CPU-time limit (user + system), seconds (float, > 0)
     "wall": 0           // wall-clock limit, seconds (float, >= 0; 0 = auto)
   },
   "memory": 33554432,   // bytes (> 0)
@@ -136,15 +136,14 @@ fields get the default for that context.
 }
 ```
 
-- `time.real` is **CPU time** (user + system), despite its name.
-- `time.wall` = `0` means **auto**: `max(4 × real, real + 4)` seconds.
+- `time.wall` = `0` means **auto**: `max(4 × cpu, cpu + 4)` seconds.
 - `memory` is enforced as an address-space limit, and the reported usage is
   peak RSS. Python's own baseline usage counts against it.
 - Values above the maximum are rejected with `422`.
 
 **Defaults and maxima.** MiB = 1,048,576 bytes.
 
-| Context | | `time.real` | `time.wall` | `memory` | `processes` | `open_files` | `output_size` |
+| Context | | `time.cpu` | `time.wall` | `memory` | `processes` | `open_files` | `output_size` |
 |---|---|---|---|---|---|---|---|
 | Stdio **case** | default | 1 s | auto | 32 MiB | 1 | 4 | 1 MiB |
 | | max | 15 s | 60 s | 256 MiB | 4 | 16 | 16 MiB |
@@ -171,23 +170,23 @@ failed.
 
 ```jsonc
 {
-  "outputs": [   // one array per stdio_sets entry, same order
+  "stdio_sets": [   // one array per request stdio_sets entry, same order
     [ { "output": "3\n", "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.012, "memory": 9437184 } ]
   ],
-  "tests": [     // one array per unit_sets entry, same order
+  "unit_sets": [    // one array per request unit_sets entry, same order
     [ { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0004, "memory": 0 } ]
   ]
 }
 ```
 
-`outputs[i][j]` is the result of `stdio_sets[i].cases[j]`, and `tests[i][j]`
+`stdio_sets[i][j]` is the result of `stdio_sets[i].cases[j]`, and `unit_sets[i][j]`
 is the result of `unit_sets[i].cases[j]`. Both arrays are always present and
 are `[]` when there are no sets.
 
 | Field | Type | Description |
 |---|---|---|
 | `output` | string | Stdio: merged stdout and stderr. Unit: see [per-level behaviour](#per-level-behaviour). Invalid UTF-8 is replaced with `U+FFFD`. |
-| `passed` | bool | *(tests only)* Whether the test passed. |
+| `passed` | bool | *(unit sets only)* Whether the test passed. |
 | `status` | string | See [Statuses](#statuses). |
 | `exit_code` | int | Process exit code. |
 | `exit_signal` | int | Terminating signal number, or `0`. |
@@ -216,14 +215,14 @@ Because the limits are enforced by the operating system, `TLE`, `MLE` and
 |---|---|---|---|
 | Stdio `medium` / `high` | stdout + stderr | measured for each case | — |
 | Unit `high` / `medium` | full pytest terminal output for that test | measured for each case | `status == "OK"` and exit code 0 |
-| Unit `low` | Failure report only (pytest `longrepr` for setup/call/teardown). Empty when the test passed. | `time` = pytest's duration for the test; `memory` is always `0` | pytest outcome is `passed` |
+| Unit `low` | Failure report only (pytest `longrepr` for setup/call/teardown). Empty when the test passed. | `time` = pytest's duration for the test (wall-clock); `memory` = peak memory of the whole pytest run, the same for every test in the set | pytest outcome is `passed` |
 
 More unit `low` details:
 
 - A test that fails gets `status: "RE"` with a synthesised `exit_code: 1`.
 - If the pytest run as a whole hits a set-level limit or an internal error,
-  **every** case gets that status (`TLE`/`MLE`/`OLE`/`IE`), and all other
-  fields are zeroed.
+  **every** case gets that status (`TLE`/`MLE`/`OLE`/`IE`). For a limit
+  status, `memory` is still the run's peak memory; all other fields are zeroed.
 
 ---
 
@@ -282,7 +281,7 @@ Example, from the actual validator output:
       "isolation_level": "high",
       "cases": [
         { "input": "10\n" },
-        { "input": "100000000\n", "limit": { "time": { "real": 2 }, "memory": 67108864 } }
+        { "input": "100000000\n", "limit": { "time": { "cpu": 2 }, "memory": 67108864 } }
       ]
     }
   ]
@@ -310,8 +309,8 @@ Possible response (values are examples):
 
 ```json
 {
-  "outputs": [],
-  "tests": [[
+  "stdio_sets": [],
+  "unit_sets": [[
     { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0003, "memory": 0 },
     { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0002, "memory": 0 }
   ]]

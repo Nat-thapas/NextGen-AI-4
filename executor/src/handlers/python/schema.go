@@ -14,7 +14,7 @@ import (
 // schemas below are the Go field names with a lower-case first letter.
 
 type ExecLimitTime struct {
-	Real float64 `zog:"real" json:"real"` // CPU time, seconds
+	CPU  float64 `zog:"cpu" json:"cpu"`   // CPU time (user + system), seconds
 	Wall float64 `zog:"wall" json:"wall"` // wall-clock time, seconds; 0 = auto
 }
 
@@ -82,8 +82,8 @@ type ExecResultTest struct {
 }
 
 type ExecResult struct {
-	StdioSets [][]ExecResultOutput `json:"outputs"`
-	UnitSets  [][]ExecResultTest   `json:"tests"`
+	StdioSets [][]ExecResultOutput `json:"stdio_sets"`
+	UnitSets  [][]ExecResultTest   `json:"unit_sets"`
 }
 
 // ---------------------------------------------------------------------------
@@ -138,10 +138,10 @@ func limitSchema(what string, df ExecLimit, mx ExecLimit) *zog.StructSchema {
 
 	return zog.Struct(zog.Shape{
 		"time": zog.Struct(zog.Shape{
-			"real": zog.Float64().
-				Default(df.Time.Real).
-				GT(0, zog.Message(fmt.Sprintf("%s time limit must be positive", what))).
-				LTE(mx.Time.Real, zog.Message(fmt.Sprintf("%s time limit must be at most %g", what, mx.Time.Real))),
+			"CPU": zog.Float64().
+				Default(df.Time.CPU).
+				GT(0, zog.Message(fmt.Sprintf("%s CPU time limit must be positive", what))).
+				LTE(mx.Time.CPU, zog.Message(fmt.Sprintf("%s CPU time limit must be at most %g", what, mx.Time.CPU))),
 			"wall": zog.Float64().
 				Default(df.Time.Wall).
 				GTE(0, zog.Message(fmt.Sprintf("%s wall-clock time limit must be positive, or zero for automatic", what))).

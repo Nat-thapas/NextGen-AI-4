@@ -102,7 +102,7 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 	// pytest exits with 1 when any test fails, so RE is expected here; only
 	// limits and internal errors apply to the whole set.
 	if status := classify(res.Metadata, len(res.Output), set.Limit); status != StatusOK && status != StatusRE {
-		setAll(ExecResultTest{Status: status})
+		setAll(ExecResultTest{Status: status, Memory: res.Metadata.Memory})
 		return nil
 	}
 
@@ -134,6 +134,8 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 			Passed: t.Outcome == "passed",
 			Status: StatusOK,
 			Time:   t.Setup.Duration + t.Call.Duration + t.Teardown.Duration,
+			// All tests share one process, so this is the whole set's peak memory.
+			Memory: res.Metadata.Memory,
 		}
 		if !r.Passed {
 			var outputs []string
@@ -182,7 +184,7 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 			Status:     o.Status,
 			ExitCode:   o.Meta.ExitCode,
 			ExitSignal: o.Meta.ExitSignal,
-			Time:       o.Meta.Time.Real.Seconds(),
+			Time:       o.Meta.Time.CPU.Seconds(),
 			Memory:     o.Meta.Memory,
 		}
 	}
@@ -226,7 +228,7 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, c 
 		Status:     status,
 		ExitCode:   res.Metadata.ExitCode,
 		ExitSignal: res.Metadata.ExitSignal,
-		Time:       res.Metadata.Time.Real.Seconds(),
+		Time:       res.Metadata.Time.CPU.Seconds(),
 		Memory:     res.Metadata.Memory,
 	}
 	return nil

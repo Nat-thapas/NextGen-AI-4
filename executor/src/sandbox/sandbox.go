@@ -20,7 +20,7 @@ import (
 )
 
 type ExecLimitTime struct {
-	Real time.Duration
+	CPU  time.Duration
 	Wall time.Duration
 }
 
@@ -206,14 +206,14 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		isolateArgs = append(isolateArgs, "-s")
 	}
 
-	if options.Limit.Time.Real >= 0 {
-		isolateArgs = append(isolateArgs, "-t", strconv.FormatFloat(options.Limit.Time.Real.Seconds(), 'f', 3, 64))
+	if options.Limit.Time.CPU >= 0 {
+		isolateArgs = append(isolateArgs, "-t", strconv.FormatFloat(options.Limit.Time.CPU.Seconds(), 'f', 3, 64))
 	}
 
 	execWallTimeout := options.Limit.Time.Wall
 	if execWallTimeout == 0 {
-		if options.Limit.Time.Real >= 0 {
-			execWallTimeout = max(options.Limit.Time.Real*4, options.Limit.Time.Real+4*time.Second)
+		if options.Limit.Time.CPU >= 0 {
+			execWallTimeout = max(options.Limit.Time.CPU*4, options.Limit.Time.CPU+4*time.Second)
 		} else {
 			execWallTimeout = Config.Timeout.WallDefault
 		}

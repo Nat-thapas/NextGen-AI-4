@@ -187,8 +187,8 @@ type caseResult struct {
 }
 
 type response struct {
-	Outputs [][]caseResult `json:"outputs"`
-	Tests   [][]caseResult `json:"tests"`
+	Outputs [][]caseResult `json:"stdio_sets"`
+	Tests   [][]caseResult `json:"unit_sets"`
 }
 
 func post(t testing.TB, s *server, path string, body any) (int, []byte) {
@@ -375,7 +375,7 @@ func TestStdio(t *testing.T) {
 				},
 				{
 					name: "time limit", submission: "while True:\n    pass",
-					c: withLimit(input(""), map[string]any{"time": map[string]any{"real": 0.5}}), status: "TLE",
+					c: withLimit(input(""), map[string]any{"time": map[string]any{"cpu": 0.5}}), status: "TLE",
 				},
 				{
 					name: "memory limit", submission: "a = []\nwhile True:\n    a.append(bytearray(1024 * 1024))",
@@ -407,7 +407,7 @@ func TestStdioCaseOrder(t *testing.T) {
 	for _, level := range []string{"medium", "high"} {
 		t.Run(level, func(t *testing.T) {
 			res := mustExecute(t, defaultServer, stdioRequest("print(int(input()) * 2)", level,
-				map[string]any{"time": map[string]any{"real": 15}}, cases...))
+				map[string]any{"time": map[string]any{"cpu": 15}}, cases...))
 			for i, r := range res.Outputs[0] {
 				if r.Status != "OK" || r.Output != fmt.Sprintf("%d\n", i*2) {
 					t.Fatalf("case %d: %+v", i, r)
@@ -420,9 +420,9 @@ func TestStdioCaseOrder(t *testing.T) {
 // When the whole medium batch is killed for exceeding the set-level limit,
 // unfinished cases should report the limit that was hit, not IE.
 func TestStdioMediumBatchLimit(t *testing.T) {
-	caseLimit := map[string]any{"time": map[string]any{"real": 10}}
+	caseLimit := map[string]any{"time": map[string]any{"cpu": 10}}
 	res := mustExecute(t, defaultServer, stdioRequest("while True:\n    pass", "medium",
-		map[string]any{"time": map[string]any{"real": 1, "wall": 3}},
+		map[string]any{"time": map[string]any{"cpu": 1, "wall": 3}},
 		withLimit(input(""), caseLimit), withLimit(input(""), caseLimit)))
 	for i, r := range res.Outputs[0] {
 		t.Run(fmt.Sprint(i), func(t *testing.T) { expectStatus(t, r, "TLE") })
@@ -500,9 +500,9 @@ func TestUnit(t *testing.T) {
 				slow := script("while True:\n    pass")
 				var setLimit map[string]any
 				if level == "low" {
-					setLimit = map[string]any{"time": map[string]any{"real": 1}}
+					setLimit = map[string]any{"time": map[string]any{"cpu": 1}}
 				} else {
-					slow = withLimit(slow, map[string]any{"time": map[string]any{"real": 0.5}})
+					slow = withLimit(slow, map[string]any{"time": map[string]any{"cpu": 0.5}})
 				}
 				res := mustExecute(t, defaultServer, unitRequest(submission, level, setLimit, fast, slow))
 				expectStatus(t, res.Tests[0][1], "TLE")
@@ -526,7 +526,7 @@ func TestUnitCaseOrder(t *testing.T) {
 				t.Skip("pytest-json-report not available inside the sandbox")
 			}
 			res := mustExecute(t, defaultServer, unitRequest("", level,
-				map[string]any{"time": map[string]any{"real": 15}}, cases...))
+				map[string]any{"time": map[string]any{"cpu": 15}}, cases...))
 			for i, r := range res.Tests[0] {
 				if r.Passed == nil || *r.Passed != (i%2 == 0) {
 					t.Fatalf("case %d: %+v", i, r)
@@ -548,7 +548,7 @@ func TestBoxWaitTimeout(t *testing.T) {
 	}
 	defer s.stop()
 
-	sleeper := withLimit(input(""), map[string]any{"time": map[string]any{"real": 1, "wall": 4}})
+	sleeper := withLimit(input(""), map[string]any{"time": map[string]any{"cpu": 1, "wall": 4}})
 	body := stdioRequest("import time\ntime.sleep(3)", "high", nil, sleeper, sleeper)
 
 	start := time.Now()
@@ -590,7 +590,7 @@ func TestGracefulShutdown(t *testing.T) {
 			defer s.stop()
 
 			body := stdioRequest(fmt.Sprintf("import time\ntime.sleep(%g)\nprint('done')", tc.sleep), "high", nil,
-				withLimit(input(""), map[string]any{"time": map[string]any{"real": 1, "wall": 40}}))
+				withLimit(input(""), map[string]any{"time": map[string]any{"cpu": 1, "wall": 40}}))
 
 			type reply struct {
 				status int

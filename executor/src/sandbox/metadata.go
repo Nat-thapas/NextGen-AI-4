@@ -14,7 +14,7 @@ type ExecResultMetaCSW struct {
 }
 
 type ExecResultMetaTime struct {
-	Real time.Duration
+	CPU  time.Duration
 	Wall time.Duration
 }
 
@@ -73,7 +73,7 @@ func ParseMetadata(metadataPath string) (ExecResultMeta, error) {
 			metadata.Status = value
 		case "time":
 			if val, err := strconv.ParseFloat(value, 64); err == nil {
-				metadata.Time.Real = time.Duration(val * float64(time.Second))
+				metadata.Time.CPU = time.Duration(val * float64(time.Second))
 			}
 		case "time-wall":
 			if val, err := strconv.ParseFloat(value, 64); err == nil {
