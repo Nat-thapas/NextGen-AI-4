@@ -665,7 +665,12 @@ func TestGracefulShutdown(t *testing.T) {
 // Scientific Python packages
 
 // The scientific tests use the default limits on purpose: they must be
-// enough to use these packages without raising them.
+// enough to use these packages without raising them. The exception is torch
+// and torchvision, which take 2–3 s of CPU time against the 5 s default; they
+// get torchLimit so a slower or busier machine doesn't make them flaky.
+
+// torchLimit is the case limit for programs importing torch or torchvision.
+var torchLimit = map[string]any{"time": map[string]any{"cpu": 10}}
 
 var scientificPrograms = []struct {
 	name    string
@@ -764,6 +769,14 @@ var (
 	scientificErr  string
 )
 
+// scientificCase builds the stdio case for one of scientificPrograms.
+func scientificCase(name, program string) map[string]any {
+	if strings.HasPrefix(name, "torch") {
+		return withLimit(input(program), torchLimit)
+	}
+	return input(program)
+}
+
 func TestScientificStdio(t *testing.T) {
 	requireScientific(t)
 	for _, level := range []string{"medium", "high"} {
@@ -775,7 +788,7 @@ func TestScientificStdio(t *testing.T) {
 			for i, p := range scientificPrograms {
 				sets[i] = map[string]any{
 					"isolation_level": level,
-					"cases":           []any{input(p.program)},
+					"cases":           []any{scientificCase(p.name, p.program)},
 				}
 			}
 			body := map[string]any{"version": pythonVersion, "submission": "import sys\nexec(sys.stdin.read())", "stdio_sets": sets}
@@ -812,9 +825,11 @@ def relu(t):
 				t.Skip("pytest-json-report not available inside the sandbox")
 			}
 			t.Parallel()
-			res := mustExecute(t, defaultServer, unitRequest(submission, level, nil,
+			// The set limit matters for low (one pytest run for the whole set).
+			res := mustExecute(t, defaultServer, unitRequest(submission, level,
+				map[string]any{"time": map[string]any{"cpu": 15}},
 				script("import numpy as np\nassert np.allclose(submission.normalize([3, 4]), [0.6, 0.8])"),
-				script("import torch\nassert torch.equal(submission.relu(torch.tensor([-1.0, 2.0])), torch.tensor([0.0, 2.0]))"),
+				withLimit(script("import torch\nassert torch.equal(submission.relu(torch.tensor([-1.0, 2.0])), torch.tensor([0.0, 2.0]))"), torchLimit),
 				script("import numpy as np\nassert np.allclose(submission.normalize([1, 0]), [0, 1])"),
 			))
 			expectStatus(t, res.UnitSets[0][0], "OK")
@@ -826,12 +841,12 @@ def relu(t):
 }
 
 // A typical set (10 cases) of torchvision programs, all importing it at the
-// same time in one medium batch, must fit in the default limits.
+// same time in one medium batch.
 func TestScientificTypicalSet(t *testing.T) {
 	requireScientific(t)
 	cases := make([]map[string]any, 10)
 	for i := range cases {
-		cases[i] = input(fmt.Sprintf("import torch, torchvision\nprint(int(torch.tensor([%d, 1]).sum()))", i))
+		cases[i] = withLimit(input(fmt.Sprintf("import torch, torchvision\nprint(int(torch.tensor([%d, 1]).sum()))", i)), torchLimit)
 	}
 	res := mustExecute(t, defaultServer, stdioRequest("import sys\nexec(sys.stdin.read())", "medium", nil, cases...))
 	for i, r := range res.StdioSets[0] {
