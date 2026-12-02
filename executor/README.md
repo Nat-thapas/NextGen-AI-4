@@ -85,6 +85,7 @@ The service is Linux-only, because isolate is Linux-only.
 | Go **1.26+** | Required by Fiber v3.7 (`go.mod` says `go 1.26.0`). |
 | **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
 | Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.12`). |
+| Extra Python packages | Optional; anything submissions should be able to import (the Docker image includes numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, torch and torchvision). Same visibility rules as the next row. |
 | `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
 
 ### Matching your isolate install
@@ -108,10 +109,18 @@ so it also needs read/write access there. You can run
 
 ### Docker
 
-A Dockerfile is planned for this repository. Compose and orchestration files
-will live outside this repo. Until then, the table above lists what the
-container image needs. Remember that isolate needs elevated privileges in a
-container (it creates namespaces and, if enabled, cgroups).
+The `Dockerfile` builds an image with everything above, plus numpy, pandas,
+scipy, scikit-learn, opencv-python, matplotlib and CPU-only torch/torchvision
+for submissions. `docker-compose.yml` is a local testing setup:
+
+```bash
+docker compose up --build
+```
+
+isolate needs some extra container privileges. The compose file grants exactly
+those (a minimal capability set, a custom seccomp profile and an AppArmor
+profile) instead of `privileged: true`. **See [docker/README.md](docker/README.md)**
+before deploying.
 
 ---
 
@@ -131,6 +140,7 @@ precedence. All values are read **once at startup**.
 | `CONCURRENT_EXEC_LIMIT` | `16` | Number of isolate boxes, i.e. the maximum number of sandboxes running at once. Box IDs `0 … N-1` are used. |
 | `ISOLATE_PATH` | `/usr/local/bin/isolate` | Path to the isolate binary. |
 | `ISOLATE_BOXES_ROOT` | `/var/local/lib/isolate/` | Must equal isolate's `box_root`. |
+| `ISOLATE_EXTRA_DIRS` | *(empty)* | Extra comma-separated isolate directory rules, each passed as `--dir=<rule>`. For example, `/etc` exposes the host's `/etc` read-only, which apt-installed numpy/matplotlib need for Debian's `/etc/alternatives` and `/etc/matplotlibrc`. pip-installed packages don't need it. |
 | `TEMP_PATH` | `/tmp/nextgen-ai-executor` | Scratch directory for metadata and reports. ⚠️ **Deleted and recreated at startup.** Never point it at a shared directory. |
 | `EXEC_WAIT_DELAY` | `5s` | Grace period for isolate's I/O to close after it is killed (`exec.Cmd.WaitDelay`). |
 | `ISOLATE_INIT_TIMEOUT` | `5s` | Timeout for `isolate --init`. |
@@ -142,9 +152,23 @@ precedence. All values are read **once at startup**.
 | `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit). |
 | `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
+| `PYTHON_MATPLOTLIB_CACHE_DIR` | *(empty)* | Directory with a pre-built matplotlib font cache, copied into every sandbox. Without it, matplotlib rebuilds its cache on every run: that is slow, and it starts a thread, which fails under the default 1-process limit. Build it with `MPLCONFIGDIR=<dir> python3 -c "import matplotlib.pyplot"`, and rebuild it when matplotlib is upgraded. The Docker image does this at build time. |
 
 Durations use Go syntax (`500ms`, `5s`, `1m`). Malformed numbers or durations
 abort startup.
+
+### Sandbox environment
+
+Every program runs with these environment variables (`sandboxEnv` in
+`src/handlers/python/config.go`):
+
+- `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
+  `NUMEXPR_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `BLIS_NUM_THREADS` and
+  `OPENCV_FOR_THREADS_NUM` are set to `1`. Math libraries otherwise start one
+  thread per CPU. Threads count towards the process limit, and idle worker
+  threads spin and burn CPU time: importing numpy took 1.4 s of CPU time instead
+  of 0.07 s.
+- `HOME=/box`, `MPLBACKEND=Agg`, `MPLCONFIGDIR=/box/.config/matplotlib`.
 
 Per-request resource limits (time, memory, processes and so on) have built-in
 defaults and maxima defined in `src/handlers/python/config.go`. They are not
@@ -194,6 +218,14 @@ pool of `CONCURRENT_EXEC_LIMIT` boxes.
 │   └── unit_color_conftest.py   # Colours low-isolation failure reports
 ├── tests/
 │   └── integration_test.go      # Black-box tests against real isolate
+├── docker/
+│   ├── README.md                # Container security settings explained
+│   ├── requirements.txt         # Python packages installed in the image
+│   ├── seccomp.json             # seccomp profile (generated)
+│   ├── generate_seccomp.py      # Generates seccomp.json from Docker's default profile
+│   └── apparmor-profile         # AppArmor profile (load on the host)
+├── Dockerfile
+├── docker-compose.yml           # Local testing setup
 └── .env.example
 ```
 
@@ -212,6 +244,19 @@ everything if isolate isn't runnable. They skip the low-isolation unit tests if
 `pytest-json-report` isn't importable inside the sandbox. They use box IDs
 `0 … CONCURRENT_EXEC_LIMIT-1`, so don't run them while a local executor is
 running against the same box root.
+
+The scientific-package tests skip if those packages aren't importable inside
+the sandbox.
+
+To test a running executor instead, such as the Docker container, point the
+tests at it:
+
+```bash
+EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
+```
+
+The two tests that need their own server (box-wait timeout, graceful shutdown)
+are skipped in that mode.
 
 ---
 

@@ -1,0 +1,76 @@
+# syntax=docker/dockerfile:1.7
+
+# Code executor: Go service + isolate + Python with scientific packages.
+#
+# isolate needs extra container privileges to create its sandboxes; see
+# docker-compose.yml and docker/README.md for the required run options.
+
+ARG GO_VERSION=1.26
+
+# ---------------------------------------------------------------------------
+# Build the Go service
+FROM golang:${GO_VERSION}-trixie AS build
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY src ./src
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/executor ./src
+
+# ---------------------------------------------------------------------------
+# Runtime image
+FROM debian:trixie-slim
+
+# isolate from its official Debian repository (https://github.com/ioi/isolate).
+# The repository only provides amd64 packages.
+ADD --checksum=sha256:da9e84892eb3918976b024e2df60395a230b1f95ee4dfdf0457cec441fddf353 \
+    https://www.ucw.cz/isolate/debian/signing-key.asc /etc/apt/keyrings/isolate.asc
+RUN chmod 644 /etc/apt/keyrings/isolate.asc \
+    && printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://www.ucw.cz/isolate/debian/' \
+        'Suites: trixie-isolate' \
+        'Components: main' \
+        'Architectures: amd64' \
+        'Signed-By: /etc/apt/keyrings/isolate.asc' \
+        > /etc/apt/sources.list.d/isolate.sources
+
+# - python3, python3-pip: the interpreter submissions run with, and pip to
+#   install packages system-wide.
+# - libgl1, libglib2.0-0t64: runtime libraries needed by opencv-python.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        isolate/trixie-isolate \
+        python3 \
+        python3-pip \
+        libgl1 \
+        libglib2.0-0t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Python packages for submissions, installed into /usr/local so they are
+# visible inside the sandbox.
+COPY docker/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --break-system-packages -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
+WORKDIR /opt/executor
+
+# Pre-built matplotlib font cache, copied into every sandbox (see
+# PYTHON_MATPLOTLIB_CACHE_DIR). Rebuilt whenever matplotlib changes.
+RUN MPLCONFIGDIR=/opt/executor/matplotlib-cache python3 -c "import matplotlib.pyplot"
+
+COPY helpers ./helpers
+COPY --from=build /out/executor ./executor
+
+ENV HOST=0.0.0.0 \
+    PORT=6173 \
+    LOG_LEVEL=WARN \
+    ISOLATE_PATH=/usr/bin/isolate \
+    ISOLATE_BOXES_ROOT=/var/lib/isolate \
+    PYTHON_PATH=/usr/bin/python{version} \
+    PYTHON_AVAILABLE_VERSIONS=3.13 \
+    PYTHON_MATPLOTLIB_CACHE_DIR=/opt/executor/matplotlib-cache
+
+EXPOSE 6173
+STOPSIGNAL SIGTERM
+CMD ["/opt/executor/executor"]

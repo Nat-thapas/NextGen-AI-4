@@ -308,7 +308,10 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	for name, destination := range options.OutputFilePaths {
 		teardownEG.Go(func() error {
 			sourcePath := filepath.Join(boxRoot, name)
-			if err := file.CopyFile(destination.Path, sourcePath, destination.Perm); err != nil {
+			if err := file.CopyFile(destination.Path, sourcePath, destination.Perm); errors.Is(err, os.ErrNotExist) {
+				// Expected when the program was stopped (e.g. by a limit) before writing it.
+				logger.Logger.Debug("sandbox: output file was not created", "boxId", boxId, "sourcePath", sourcePath)
+			} else if err != nil {
 				logger.Logger.Warn("sandbox: failed to copy output file", "boxId", boxId, "error", err, "sourcePath", sourcePath, "destinationPath", destination.Path)
 			} else {
 				logger.Logger.Debug("sandbox: copied output file", "boxId", boxId, "sourcePath", sourcePath, "destinationPath", destination.Path)

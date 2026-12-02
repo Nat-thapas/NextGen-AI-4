@@ -1,0 +1,52 @@
+# Local testing setup for the executor image. (Production compose files live
+# outside this repository; copy the security settings below.)
+#
+#   docker compose up --build
+#   curl http://127.0.0.1:6173/health
+#
+# On hosts with AppArmor (e.g. Ubuntu), load the profile first:
+#   sudo apparmor_parser -r -W docker/apparmor-profile
+# or, if you can't, run with EXECUTOR_APPARMOR_PROFILE=unconfined.
+# See docker/README.md for what each setting is for.
+
+services:
+  executor:
+    build: .
+    image: nextgen-ai-executor:dev
+    platform: linux/amd64 # isolate's Debian repository is amd64-only
+    ports:
+      - "127.0.0.1:6173:6173"
+    environment:
+      LOG_LEVEL: INFO
+      SHUTDOWN_TIMEOUT: 30s
+
+    # isolate needs these capabilities to build sandboxes (namespaces, mounts,
+    # chroot, switching to the sandbox user, killing sandboxed processes).
+    # Everything else is dropped.
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - SYS_CHROOT
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/seccomp.json
+      - apparmor=${EXECUTOR_APPARMOR_PROFILE:-nextgen-executor}
+
+    # Longer than SHUTDOWN_TIMEOUT so in-flight requests can finish or be
+    # aborted cleanly.
+    stop_grace_period: 45s
+
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6173/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3

@@ -1,0 +1,20 @@
+# Python packages available to submissions inside the sandbox.
+# Installed system-wide (/usr/local/lib/python3.X/dist-packages) so they are
+# visible inside isolate boxes. Versions are the ones the integration tests
+# were run against; bump them deliberately.
+
+# CPU-only builds of torch/torchvision come from PyTorch's own index.
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# Needed by the executor itself (unit tests).
+pytest==9.2.0
+pytest-json-report==1.5.0
+
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1
+scikit-learn==1.9.1
+opencv-python==5.1.0.95
+matplotlib==3.11.2
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu

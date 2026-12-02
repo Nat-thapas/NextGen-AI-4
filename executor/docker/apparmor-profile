@@ -1,0 +1,91 @@
+# AppArmor profile for the NextGen AI code executor container.
+#
+# Based on Docker's default profile ("docker-default", generated from
+# github.com/moby/profiles/apparmor/template.go), with one change: Docker's
+# profile denies all mounts, but isolate builds each sandbox in a private mount
+# namespace with a tmpfs root, bind mounts and a fresh /proc. Those mount
+# operations are allowed here; everything else matches docker-default.
+#
+# Load it on the host (once per boot, or install it under /etc/apparmor.d/):
+#
+#     sudo apparmor_parser -r -W docker/apparmor-profile
+#
+# and run the container with:  --security-opt apparmor=nextgen-executor
+# (see docker-compose.yml). Hosts without AppArmor ignore this profile.
+
+#include <tunables/global>
+
+profile nextgen-executor flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  # Disallow obsolete socket families removed from the Linux kernel.
+  deny network ax25,
+  deny network ipx,
+  deny network appletalk,
+  deny network netrom,
+  deny network rose,
+  deny network econet,
+  deny network atmsvc,
+  deny network irda,
+  deny network wanpipe,
+  deny network isdn,
+  deny network caif,
+  # Disallow AF_ALG (Linux kernel crypto API).
+  deny network alg,
+  # Disallow AF_VSOCK to prevent host/guest communication.
+  deny network vsock,
+  capability,
+  file,
+  umount,
+
+  # --- isolate: sandbox construction (replaces docker-default's "deny mount") ---
+  # These match the mount() calls in isolate's isolate.c and rules.c. Sandbox
+  # mounts happen under the box root, /var/lib/isolate in this image; update
+  # the paths if you change box_root in /etc/isolate.
+  #
+  # mount(NULL, "/", NULL, MS_REC|MS_PRIVATE): keep sandbox mounts out of
+  # the parent namespace.
+  mount options=(rprivate) -> /,
+  # The sandbox's root ramdisk.
+  mount fstype=tmpfs -> /var/lib/isolate/**,
+  # Fresh /proc for the sandbox's PID namespace (directory rules with the
+  # "fs" flag), later remounted with hidepid=2.
+  mount fstype=proc -> /var/lib/isolate/**,
+  # Bind mounts of the box and system directories (/usr, /lib, ...).
+  mount options in (bind, rbind, nosuid, nodev, noexec, ro, rw) -> /var/lib/isolate/**,
+  # Each mount is followed by a remount to apply its flags.
+  remount /var/lib/isolate/**,
+  # --- end isolate ---
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # Host (privileged) processes may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # runc / crun may send signals to container processes (for "docker stop").
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  # dockerd may send signals to container processes (for "docker kill").
+  signal (receive) peer=docker-default,
+  # Container processes may send signals amongst themselves (isolate kills
+  # sandboxed processes on timeout and cleanup).
+  signal (send,receive) peer=nextgen-executor,
+  signal (send,receive) peer=nextgen-executor//&unconfined,
+  ptrace (trace,tracedby,read,readby) peer=nextgen-executor,
+  ptrace (trace,tracedby,read,readby) peer=nextgen-executor//&unconfined,
+}

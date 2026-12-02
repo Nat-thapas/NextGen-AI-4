@@ -129,31 +129,51 @@ fields get the default for that context.
     "cpu": 1,           // CPU-time limit (user + system), seconds (float, > 0)
     "wall": 0           // wall-clock limit, seconds (float, >= 0; 0 = auto)
   },
-  "memory": 33554432,   // bytes (> 0)
+  "memory": 2147483648, // address-space limit, bytes (> 0)
   "processes": 1,       // max processes/threads (> 0)
-  "open_files": 4,      // max open file descriptors (> 0)
+  "open_files": 16,     // max open file descriptors (> 0)
   "output_size": 1048576 // max size of any written file, incl. stdout, bytes (> 0)
 }
 ```
 
 - `time.wall` = `0` means **auto**: `max(4 × cpu, cpu + 4)` seconds.
-- `memory` is enforced as an address-space limit, and the reported usage is
-  peak RSS. Python's own baseline usage counts against it.
+- `memory` limits **address space** (virtual memory), not actual memory use;
+  the reported `memory` is peak RSS (actual use). Libraries reserve far more
+  address space than they use: importing numpy reserves ~350 MiB and
+  torchvision ~1 GiB, while using ~30 MiB and ~350 MiB. Hence the high
+  defaults. Limits are meant to stop runaway programs, not to measure memory
+  precisely.
+- `processes` counts threads too. Math libraries are already limited to one
+  thread (see the README's *Sandbox environment*). In `medium`, programs
+  effectively **cannot start threads or subprocesses**: the limit is enforced
+  per user (`RLIMIT_NPROC`), all cases of a batch share one sandbox user, and
+  the batch's processes already exceed the per-case maximum of 4. Use `high`
+  for programs that need threads (e.g. `threading`, `multiprocessing`, torch
+  `DataLoader` workers).
 - Values above the maximum are rejected with `422`.
 
 **Defaults and maxima.** MiB = 1,048,576 bytes.
 
 | Context | | `time.cpu` | `time.wall` | `memory` | `processes` | `open_files` | `output_size` |
 |---|---|---|---|---|---|---|---|
-| Stdio **case** | default | 1 s | auto | 32 MiB | 1 | 4 | 1 MiB |
-| | max | 15 s | 60 s | 256 MiB | 4 | 16 | 16 MiB |
-| Unit **case** | default | 1 s | auto | 128 MiB | 1 | 12 | 1 MiB |
-| | max | 15 s | 60 s | 256 MiB | 4 | 16 | 16 MiB |
-| Stdio / unit **set (batch)** | default | 5 s | auto | 128 MiB | 128 | 512 | 4 MiB |
-| | max | 15 s | 60 s | 256 MiB | 256 | 1024 | 16 MiB |
+| Stdio **case** | default | 1 s | auto | 2 GiB | 1 | 16 | 1 MiB |
+| | max | 15 s | 60 s | 8 GiB | 4 | 64 | 16 MiB |
+| Unit **case** | default | 1 s | auto | 2 GiB | 1 | 32 | 1 MiB |
+| | max | 15 s | 60 s | 8 GiB | 4 | 64 | 16 MiB |
+| Stdio / unit **set (batch)** | default | 5 s | auto | 2 GiB | 128 | 512 | 4 MiB |
+| | max | 15 s | 60 s | 8 GiB | 256 | 1024 | 16 MiB |
 
-These values are compiled in (`src/handlers/python/config.go`). pytest alone
-uses about 40 MiB of RSS, which is why unit cases get a higher memory default.
+These values are compiled in (`src/handlers/python/config.go`).
+
+**Heavy libraries need more CPU time than the 1 s default** just to import.
+Approximate CPU time to import, measured single-threaded:
+
+| Library | numpy | scipy | pandas | opencv | scikit-learn | torch | torchvision |
+|---|---|---|---|---|---|---|---|
+| CPU time | 0.07 s | 0.08 s | 0.3 s | 0.3 s | 0.7 s | 1.2 s | 2.2 s |
+
+Set `time.cpu` accordingly (e.g. 5–10 s for torch code). In `medium`, also
+raise the set-level limit, since every case in the batch imports the library.
 
 > In `medium`, a batch runs up to 64 cases **in parallel inside one sandbox**.
 > The set-level `limit` caps the whole batch, so make it generous enough for
@@ -201,7 +221,7 @@ Statuses are checked in this order, and the first match wins:
 |---|---|---|
 | `IE` | Internal error | The sandbox failed (isolate error, the batch runner crashed, the pytest report couldn't be read and so on). Not the submission's fault. Check the logs. |
 | `TLE` | Time limit exceeded | The process was killed for timing out, or used more CPU or wall time than its limit. |
-| `MLE` | Memory limit exceeded | Peak RSS > `memory`, **or** a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. This catches Python `MemoryError`. |
+| `MLE` | Memory limit exceeded | A non-zero exit whose output ends with an allocation failure (`MemoryError`, numpy's `_ArrayMemoryError`, torch's `can't allocate memory`, `std::bad_alloc`, …), **or** peak RSS > `memory`, **or** a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. |
 | `OLE` | Output limit exceeded | A non-zero exit, and output length ≥ `output_size`. |
 | `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**. |
 | `OK` | Ran to completion | Exit code 0. For stdio this does **not** mean the output is correct. |

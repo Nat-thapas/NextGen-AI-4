@@ -9,6 +9,13 @@
 //
 //	go test ./tests/ -v
 //
+// To test an already running executor instead (e.g. the Docker container),
+// set EXECUTOR_TEST_URL, and PYTHON_AVAILABLE_VERSIONS to its Python version:
+//
+//	EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
+//
+// Tests that need their own specially configured server are skipped then.
+//
 // Note: the tests use the same isolate box IDs (0 … CONCURRENT_EXEC_LIMIT-1)
 // as a locally running executor, so don't run both at the same time.
 package tests
@@ -65,12 +72,18 @@ func run(m *testing.M) int {
 		return df
 	}
 
+	pythonVersion = strings.Split(lookup("PYTHON_AVAILABLE_VERSIONS", "3.12"), ",")[0]
+
+	if externalURL := os.Getenv("EXECUTOR_TEST_URL"); externalURL != "" {
+		defaultServer = &server{url: strings.TrimSuffix(externalURL, "/")}
+		return checkLowAvailable(m)
+	}
+
 	isolatePath := lookup("ISOLATE_PATH", "/usr/local/bin/isolate")
 	if err := exec.Command(isolatePath, "--version").Run(); err != nil {
 		fmt.Printf("skipping integration tests: isolate at %q is not runnable: %v\n", isolatePath, err)
 		return 0
 	}
-	pythonVersion = strings.Split(lookup("PYTHON_AVAILABLE_VERSIONS", "3.12"), ",")[0]
 
 	tmp, err := os.MkdirTemp("", "executor-it-")
 	if err != nil {
@@ -94,6 +107,10 @@ func run(m *testing.M) int {
 	}
 	defer defaultServer.stop()
 
+	return checkLowAvailable(m)
+}
+
+func checkLowAvailable(m *testing.M) int {
 	// Low-isolation unit sets need pytest-json-report visible inside the sandbox.
 	res := mustExecute(nil, defaultServer, map[string]any{
 		"version":    pythonVersion,
@@ -107,6 +124,9 @@ func run(m *testing.M) int {
 
 	return m.Run()
 }
+
+// isExternal reports whether the tests run against an external server.
+func isExternal() bool { return defaultServer.cmd == nil }
 
 func startServer(overrides map[string]string) (*server, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -159,7 +179,7 @@ func startServer(overrides map[string]string) (*server, error) {
 }
 
 func (s *server) stop() {
-	if s.cmd.ProcessState != nil {
+	if s.cmd == nil || s.cmd.ProcessState != nil {
 		return // already exited
 	}
 	_ = s.cmd.Process.Signal(os.Interrupt)
@@ -539,6 +559,9 @@ func TestUnitCaseOrder(t *testing.T) {
 // With a single box and a short wait timeout, a request that can't get a box
 // in time is rejected with 503.
 func TestBoxWaitTimeout(t *testing.T) {
+	if isExternal() {
+		t.Skip("needs its own server")
+	}
 	s, err := startServer(map[string]string{
 		"CONCURRENT_EXEC_LIMIT":    "1",
 		"ISOLATE_BOX_WAIT_TIMEOUT": "1s",
@@ -572,6 +595,9 @@ func TestBoxWaitTimeout(t *testing.T) {
 // On SIGINT/SIGTERM the server finishes in-flight requests, and aborts them
 // with 503 if they take longer than SHUTDOWN_TIMEOUT.
 func TestGracefulShutdown(t *testing.T) {
+	if isExternal() {
+		t.Skip("needs its own server")
+	}
 	for _, tc := range []struct {
 		name     string
 		timeout  string
