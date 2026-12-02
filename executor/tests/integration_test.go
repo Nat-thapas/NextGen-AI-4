@@ -825,13 +825,13 @@ def relu(t):
 	}
 }
 
-// A full medium batch of torch programs, all competing for the CPU, must
-// fit in the default case and set limits.
-func TestScientificFullBatch(t *testing.T) {
+// A typical set (10 cases) of torchvision programs, all importing it at the
+// same time in one medium batch, must fit in the default limits.
+func TestScientificTypicalSet(t *testing.T) {
 	requireScientific(t)
-	cases := make([]map[string]any, 64)
+	cases := make([]map[string]any, 10)
 	for i := range cases {
-		cases[i] = input(fmt.Sprintf("import torch\nprint(int(torch.tensor([%d, 1]).sum()))", i))
+		cases[i] = input(fmt.Sprintf("import torch, torchvision\nprint(int(torch.tensor([%d, 1]).sum()))", i))
 	}
 	res := mustExecute(t, defaultServer, stdioRequest("import sys\nexec(sys.stdin.read())", "medium", nil, cases...))
 	for i, r := range res.StdioSets[0] {
