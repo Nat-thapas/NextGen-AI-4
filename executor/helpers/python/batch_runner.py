@@ -151,10 +151,10 @@ def run_stdio_child(submission: typing.Any) -> typing.NoReturn:
     try:
         if isinstance(submission, BaseException):
             raise submission  # it failed to compile
-        exec(submission, namespace)
+        exec(submission, namespace)  # noqa: S102  # running the submission is the point
     except SystemExit:
         raise  # let the interpreter handle the exit code, as for a normal script
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001  # report any error like the interpreter would
         # Print the traceback like the interpreter would, without this
         # runner's own frame (exec is called from here).
         # (Python 3.13+'s excepthook ignores its tb argument and prints
@@ -179,7 +179,7 @@ def flush_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110  # best-effort; the process is about to exit
             pass
 
 
@@ -196,7 +196,7 @@ def main() -> None:
             source = f.read()
         try:
             submission = compile(source, "submission.py", "exec")
-        except BaseException as exc:  # SyntaxError, ValueError (null bytes), ...
+        except BaseException as exc:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), ...
             submission = exc
     else:
         import pytest  # noqa: F401  # import once here so children don't have to
@@ -212,7 +212,7 @@ def main() -> None:
         if pid == 0:  # Child process
             try:
                 setup_child(case, redirect_stdin=(mode == "stdio"))
-            except BaseException:
+            except BaseException:  # noqa: BLE001  # any setup failure is an internal error
                 os.kill(os.getpid(), SETUP_ERROR_SIGNAL)
                 os._exit(1)  # not reached
 

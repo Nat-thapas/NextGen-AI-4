@@ -63,7 +63,7 @@ def _compile_body(index: int, source: str) -> typing.Callable[[dict], None]:
 
     def run(namespace: dict) -> None:
         __tracebackhide__ = True
-        exec(code, namespace)
+        exec(code, namespace)  # noqa: S102  # runs the user's test script
         namespace["__test_body__"]()
 
     return run
@@ -72,7 +72,7 @@ def _compile_body(index: int, source: str) -> typing.Callable[[dict], None]:
 def _define_test(index: int, source: str) -> typing.Callable[[], None]:
     try:
         body = _compile_body(index, source)
-    except Exception as exc:  # SyntaxError, ValueError (null bytes), RecursionError, ...
+    except Exception as exc:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), RecursionError, ...
         # Drop the traceback into ast/compile internals; only the error itself
         # (file, line, caret, message) is useful to the reader.
         error = exc.with_traceback(None)
@@ -85,7 +85,7 @@ def _define_test(index: int, source: str) -> typing.Callable[[], None]:
 
         def test() -> None:
             __tracebackhide__ = True
-            import submission
+            import submission  # ty: ignore[import-not-found]  # exists only inside the sandbox
 
             body({"__name__": f"test_{index}", "submission": submission})
 
