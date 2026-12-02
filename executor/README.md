@@ -245,8 +245,8 @@ everything if isolate isn't runnable. They skip the low-isolation unit tests if
 `0 … CONCURRENT_EXEC_LIMIT-1`, so don't run them while a local executor is
 running against the same box root.
 
-The scientific-package tests skip if those packages aren't importable inside
-the sandbox.
+The scientific-package tests skip if those packages aren't installed (visible
+inside the sandbox). If importing them fails for any other reason, they fail.
 
 To test a running executor instead, such as the Docker container, point the
 tests at it:

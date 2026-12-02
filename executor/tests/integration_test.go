@@ -747,26 +747,35 @@ print(tuple(out.shape))
 }
 
 // requireScientific checks whether the scientific packages can be
-// imported inside the sandbox, skipping the test if not.
+// imported inside the sandbox. It skips the test if one is missing, and
+// fails it if the import fails for any other reason (e.g. a sandbox setup
+// problem), so such problems aren't hidden as skips.
 func requireScientific(t *testing.T) {
 	t.Helper()
 	scientificOnce.Do(func() {
+		// Importing everything in one process takes 5-7 s of CPU time,
+		// more than the default, so use the maximum.
 		res := mustExecute(t, defaultServer, stdioRequest(
 			"import numpy, pandas, scipy, sklearn, cv2, matplotlib, torch, torchvision", "high", nil,
-			input("")))
-		scientificErr = ""
-		if r := res.StdioSets[0][0]; r.Status != "OK" {
+			withLimit(input(""), map[string]any{"time": map[string]any{"cpu": 15}})))
+		r := res.StdioSets[0][0]
+		scientificMissing = r.Status == "RE" && strings.Contains(r.Output, "ModuleNotFoundError")
+		if r.Status != "OK" {
 			scientificErr = r.Status + ": " + r.Output
 		}
 	})
+	if scientificMissing {
+		t.Skipf("scientific packages not installed: %s", scientificErr)
+	}
 	if scientificErr != "" {
-		t.Skipf("scientific packages not usable inside the sandbox: %s", scientificErr)
+		t.Fatalf("importing the scientific packages failed: %s", scientificErr)
 	}
 }
 
 var (
-	scientificOnce sync.Once
-	scientificErr  string
+	scientificOnce    sync.Once
+	scientificErr     string
+	scientificMissing bool
 )
 
 // scientificCase builds the stdio case for one of scientificPrograms.
