@@ -100,7 +100,10 @@ On hosts with AppArmor (Ubuntu, Debian, SUSE), Docker applies its
 `docker-default` profile, which denies **all** mounts, so isolate fails even
 with `SYS_ADMIN`. `apparmor-profile` is `docker-default` with that one rule
 replaced by the specific mounts isolate performs, all under
-`/var/lib/isolate`.
+`/var/lib/isolate`. That includes the read-only bind mounts of
+[input files](../README.md#input-files) from the file cache
+(`/var/cache/nextgen-ai-executor/files`): if you change `FILE_CACHE_PATH`,
+update that rule's source path too.
 
 The profile must be loaded on the **host** before the container starts:
 
@@ -148,7 +151,7 @@ tmpfs:
 
 | Mount | Holds | Notes |
 |---|---|---|
-| `/var/lib/isolate` | isolate's box root: the submission, helper scripts and copies of the [input files](../README.md#input-files), plus everything a submission writes to `/box` or `/tmp` inside the sandbox | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
+| `/var/lib/isolate` | isolate's box root: the submission, helper scripts, and everything a submission writes to `/box` or `/tmp` inside the sandbox. [Input files](../README.md#input-files) are bind-mounted from the file cache volume and take no space here. | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
 | `/tmp` | `TEMP_PATH` (`/tmp/nextgen-ai-executor`): isolate metadata files, pytest JSON reports, batch scratch files | Small files that are deleted after each request. |
 | `/run` | isolate's lock files (`/run/isolate/locks`) | They also disappear on container restart, so a crash can't leave stale locks behind. |
 
@@ -171,12 +174,9 @@ address-space limit and doesn't cover files, and `output_size` limits each file
 but not the total. So a submission can fill the box root with many files, up to
 the tmpfs `size`. Keep the `size` caps:
 
-- The box root needs room for all `CONCURRENT_EXEC_LIMIT` boxes at once,
-  **including their input files**: each sandbox gets a copy of the files its
-  cases use (once per sandbox; cases of a `medium` batch share copies of the
-  same file). With large input files and `high` isolation, every running case
-  holds its own copy, e.g. 16 boxes × 200 MiB of files = 3.2 GiB. The
-  default of 4 GiB is generous for typical submissions without large files. Change it with
+- The box root needs room for all `CONCURRENT_EXEC_LIMIT` boxes at once. The
+  default of 4 GiB is generous for typical submissions. Input files don't
+  count: they are bind-mounted from the file cache volume. Change it with
   `EXECUTOR_BOX_TMPFS_SIZE` and `EXECUTOR_TMP_TMPFS_SIZE` (e.g. `EXECUTOR_BOX_TMPFS_SIZE=512M`).
 - tmpfs only uses memory for files that exist. The box is deleted after each
   run, so the space is freed straight away.
@@ -208,8 +208,9 @@ volumes:
   executor-files:
 ```
 
-- The volume is **disk**, not tmpfs. Files are only read from it, to copy
-  them into sandboxes, so it doesn't need to be fast.
+- The volume is **disk**, not tmpfs. Sandboxes read input files straight
+  from it through read-only bind mounts, and the kernel's page cache keeps
+  frequently used files in memory, shared by all sandboxes.
 - `FILE_CACHE_MAX_SIZE` (default 10 GiB) caps its size. The least recently
   used files are deleted when an upload doesn't fit. Make sure the volume's
   filesystem has that much free space, plus room for uploads in progress

@@ -166,6 +166,8 @@ func TestFileValidation(t *testing.T) {
 		{"absolute path", []map[string]any{ref("/etc/passwd")}},
 		{"reserved name", []map[string]any{ref("submission.py")}},
 		{"double underscore", []map[string]any{ref("__stdin__")}},
+		{"colon", []map[string]any{ref("a:b.txt")}},
+		{"equals sign", []map[string]any{ref("a=b.txt")}},
 		{"empty path", []map[string]any{ref("")}},
 		{"duplicate path", []map[string]any{ref("a.txt"), ref("a.txt")}},
 		{"bad hash", []map[string]any{{"path": "a.txt", "sha256": "xyz"}}},
@@ -269,27 +271,63 @@ func TestFilesUnit(t *testing.T) {
 	}
 }
 
-// Input files are read-only (copies of one file in a box are hard links), but
-// the working directory is writable.
+// Input files are read-only bind mounts of the cached files: no way to change,
+// replace or remove them from inside the sandbox. The working directory is
+// writable.
 func TestFilesReadOnly(t *testing.T) {
-	submission := "try:\n    open('shared.txt', 'a').write('changed')\n    print('writable')\n" +
-		"except PermissionError:\n    print('read-only')\n" +
-		"open('out.txt', 'w').write('mine')\nprint(open('out.txt').read(), open('shared.txt').read())\n"
+	submission := `import ctypes, os
+libc = ctypes.CDLL(None, use_errno=True)
+def check(call):
+    if call() != 0:
+        raise OSError(ctypes.get_errno(), "failed")
+def attempt(f):
+    try:
+        f()
+        return "CHANGED"
+    except OSError:
+        return "blocked"
+target = os.path.abspath("shared.txt").encode()
+MS_REMOUNT, MS_BIND, MNT_DETACH = 32, 4096, 2
+print(*[attempt(f) for f in [
+    lambda: open("shared.txt", "a").write("changed"),
+    lambda: os.truncate("shared.txt", 0),
+    lambda: os.chmod("shared.txt", 0o666),
+    lambda: os.utime("shared.txt"),
+    lambda: os.unlink("shared.txt"),
+    lambda: os.rename("shared.txt", "moved.txt"),
+    lambda: (open("new.txt", "w").close(), os.replace("new.txt", "shared.txt")),
+    lambda: os.link("shared.txt", "linked.txt"),
+    lambda: check(lambda: libc.mount(None, target, None, MS_REMOUNT | MS_BIND, None)),
+    lambda: check(lambda: libc.umount2(target, MNT_DETACH)),
+]])
+open("out.txt", "w").write("mine")
+print(open("out.txt").read(), open("shared.txt").read())
+# A mount, not a copy in the box: a different device from the working directory.
+print("mounted" if os.stat("shared.txt").st_dev != os.stat(".").st_dev else "copied")
+`
+	want := strings.Repeat("blocked ", 9) + "blocked\nmine S\nmounted\n"
+	shared := file(t, "shared.txt", "S")
 	for _, level := range []string{"medium", "high"} {
 		t.Run(level, func(t *testing.T) {
 			set := map[string]any{
 				"isolation_level": level,
-				"files":           []any{file(t, "shared.txt", "S")},
+				"files":           []any{shared},
 				"cases":           []any{input(""), input("")},
 			}
 			res := mustExecute(t, defaultServer, map[string]any{"version": pythonVersion, "submission": submission, "stdio_sets": []any{set}})
 			for i, r := range res.StdioSets[0] {
 				expectStatus(t, r, "OK")
-				if r.Output != "read-only\nmine S\n" {
-					t.Errorf("case %d: output = %q", i, r.Output)
+				if r.Output != want {
+					t.Errorf("case %d: output = %q, want %q", i, r.Output, want)
 				}
 			}
 		})
+	}
+
+	// Every mount is the cached file itself, so any change would show here.
+	res := mustExecute(t, defaultServer, stdioRequest("print(open('shared.txt').read())", "high", nil, withFiles(input(""), shared)))
+	if r := res.StdioSets[0][0]; r.Output != "S\n" {
+		t.Errorf("cached file changed: %+v", r)
 	}
 }
 

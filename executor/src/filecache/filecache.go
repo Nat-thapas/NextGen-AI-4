@@ -7,6 +7,9 @@
 //
 // The cache index is kept in memory and rebuilt from the directory at startup,
 // using each file's modification time as its last use (Acquire updates it).
+//
+// Cached files are bind-mounted read-only into sandboxes, so they are
+// world-readable (0444): the sandbox user must be able to read them.
 package filecache
 
 import (
@@ -19,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +41,10 @@ var (
 )
 
 var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// filePerm is the mode of cached files: read-only and readable by the sandbox
+// user, through the read-only bind mounts.
+const filePerm = 0444
 
 // ValidHash reports whether s is a lower-case hex SHA-256 hash.
 func ValidHash(s string) bool { return hashPattern.MatchString(s) }
@@ -62,6 +70,10 @@ func Path(hash string) string { return filepath.Join(Config.Path, hash) }
 // Init creates the cache directory and loads the files already in it. It must
 // be called once before the other functions.
 func Init() error {
+	// Files are bind-mounted with isolate's --dir=<in>=<out>:<options>.
+	if strings.ContainsAny(Config.Path, ":=") {
+		return fmt.Errorf("file cache path %q must not contain ':' or '='", Config.Path)
+	}
 	if err := os.MkdirAll(Config.Path, 0750); err != nil {
 		return fmt.Errorf("failed to create file cache directory at %s: %w", Config.Path, err)
 	}
@@ -90,6 +102,12 @@ func Init() error {
 		if err != nil || !de.Type().IsRegular() || !ValidHash(de.Name()) {
 			logger.Logger.Warn("filecache: ignoring unexpected entry in cache directory", "name", de.Name())
 			continue
+		}
+		// Caches written by older versions used 0640.
+		if info.Mode().Perm() != filePerm {
+			if err := os.Chmod(Path(de.Name()), filePerm); err != nil {
+				return fmt.Errorf("failed to chmod cached file %s: %w", de.Name(), err)
+			}
 		}
 		entries[de.Name()] = &entry{size: info.Size(), lastUsed: info.ModTime()}
 		total += info.Size()
@@ -198,7 +216,7 @@ func Store(hash string, r io.Reader) (size int64, created bool, err error) {
 	if hex.EncodeToString(hasher.Sum(nil)) != hash {
 		return 0, false, ErrHashMismatch
 	}
-	if err := os.Chmod(tmpPath, 0640); err != nil {
+	if err := os.Chmod(tmpPath, filePerm); err != nil {
 		return 0, false, fmt.Errorf("failed to chmod temp file: %w", err)
 	}
 

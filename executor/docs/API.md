@@ -136,7 +136,7 @@ Things to know when writing scripts:
 
 | Field | Type | Notes |
 |---|---|---|
-| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/` or `\`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`. |
+| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/`, `\`, `:` or `=`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`. |
 | `sha256` | string | **Required.** SHA-256 of the content, 64 lower-case hex digits. The file must be in the [file cache](#file-cache). |
 
 - A set's `files` go to every case of the set. When a case's `files` has the
@@ -159,13 +159,13 @@ Things to know when writing scripts:
   submission and running its script, and changes back afterwards. In `low`,
   the submission is imported only once (by the first test), so module-level
   code that reads files sees the first test's files.
-- Input files are **read-only** (mode `0444`): writing to one fails with
-  `PermissionError`. The working directory is writable, so new files can be
-  created. In a `medium` batch, copies of the same file are hard links, so a
-  program that `chmod`s its copy and changes it can affect the other cases
-  of that batch. In `high`, every case has its own copy.
-- Files take up space in the sandbox while it runs (memory, with the Docker
-  tmpfs setup). Within one sandbox each distinct file is stored once.
+- Input files are **read-only bind mounts** of the cached files (mode `0444`,
+  `noexec`). Writing to one fails with `PermissionError`. `chmod`, `utime`,
+  deleting, renaming or replacing it, and unmounting or remounting it fail
+  with other `OSError`s (`EROFS`, `EBUSY`, `EPERM`, ...). The working
+  directory is writable, so new files can be created next to them.
+- Files are not copied into the sandbox and don't use its space. Each mount
+  adds roughly 0.1 ms to sandbox setup (one mount per file per case).
 
 ### Limits
 

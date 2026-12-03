@@ -180,7 +180,8 @@ var reservedFileNames = []string{
 func validFileName(name string) bool {
 	return name != "" && name != "." && name != ".." &&
 		len(name) <= 255 &&
-		!strings.ContainsAny(name, "/\\\x00") &&
+		// ':' and '=' would break isolate's --dir=<in>=<out>:<options> syntax.
+		!strings.ContainsAny(name, "/\\:=\x00") &&
 		!strings.HasPrefix(name, "__") &&
 		!slices.Contains(reservedFileNames, name)
 }
@@ -192,7 +193,7 @@ func filesSchema() *zog.SliceSchema {
 		"path": zog.String().
 			Required(zog.Message("file path is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return validFileName(*v) },
-				zog.Message("file path must be a plain file name (no directories), not \"..\", not starting with \"__\" and not one of "+strings.Join(reservedFileNames, ", "))),
+				zog.Message("file path must be a plain file name (no directories, no ':' or '='), not \"..\", not starting with \"__\" and not one of "+strings.Join(reservedFileNames, ", "))),
 		"sha256": zog.String().
 			Required(zog.Message("file sha256 is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return filecache.ValidHash(*v) },

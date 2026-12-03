@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,10 +53,12 @@ type ExecOptions struct {
 	Dirs              []string
 	InputFilePaths    map[string]ExecFilePath    // Copy from value to key
 	InputFileContents map[string]ExecFileContent // Write from value to key
-	// InputFileLinks are hard links to create after the input files: from
-	// value (an input file) to key, both relative to the box. Only link files
-	// the program can't write to, or a change through one name shows in all.
-	InputFileLinks  map[string]string
+	// ReadOnlyFiles are files bind-mounted read-only (and noexec) into the
+	// box: from value (a path outside) to key (relative to the box). Nothing
+	// is copied, and the program can't change them in any way. Neither path
+	// may contain ':' or '=' (isolate's --dir syntax); the key's directory
+	// must be created with Dirs or exist otherwise.
+	ReadOnlyFiles   map[string]string
 	OutputFilePaths map[string]ExecFilePath // Copy from key to value
 	Limit           ExecLimit
 }
@@ -216,13 +219,13 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err)
 	}
 
-	for name, target := range options.InputFileLinks {
-		linkPath := filepath.Join(boxRoot, name)
-		targetPath := filepath.Join(boxRoot, target)
-		if err := os.Link(targetPath, linkPath); err != nil {
-			logger.Logger.Error("sandbox: failed to link input file", "boxId", boxId, "error", err, "targetPath", targetPath, "linkPath", linkPath)
-			return ExecResult{}, fmt.Errorf("failed to setup sandbox: failed to link input file: %w", err)
+	if len(options.ReadOnlyFiles) > 0 {
+		readOnlyArgs, err := prepareReadOnlyFiles(boxRoot, options.ReadOnlyFiles)
+		if err != nil {
+			logger.Logger.Error("sandbox: failed to prepare read-only files", "boxId", boxId, "error", err)
+			return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err)
 		}
+		isolateArgs = append(isolateArgs, readOnlyArgs...)
 	}
 
 	logger.Logger.Debug("sandbox: setup completed", "boxId", boxId)
@@ -383,4 +386,35 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		IsolateOutput: execOutput,
 		Metadata:      metadata,
 	}, nil
+}
+
+// prepareReadOnlyFiles creates the mount points for ReadOnlyFiles and returns
+// the isolate arguments that bind the files onto them.
+//
+// isolate binds a file onto an existing file, so each mount point is an empty
+// placeholder. isolate mounts paths inside /box with the caller's permissions
+// after giving the box to the sandbox user, so a non-root caller (setuid
+// isolate) needs to be able to enter the box: make it 0711 (enter, but not
+// list). Directory rules come after isolate's default /box rule, so they are
+// mounted on top of the box.
+//
+// Never use isolate's "maybe" option here: it also silently skips a rule
+// whose mount failed for lack of permission, leaving the empty placeholder.
+func prepareReadOnlyFiles(boxRoot string, files map[string]string) ([]string, error) {
+	if err := os.Chmod(boxRoot, 0711); err != nil {
+		return nil, fmt.Errorf("failed to chmod box: %w", err)
+	}
+	args := make([]string, 0, len(files))
+	for name, source := range files {
+		if strings.ContainsAny(name+source, ":=") {
+			return nil, fmt.Errorf("read-only file paths must not contain ':' or '=': %q, %q", name, source)
+		}
+		placeholder, err := os.OpenFile(filepath.Join(boxRoot, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0444)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create mount point for %s: %w", name, err)
+		}
+		placeholder.Close()
+		args = append(args, "--dir="+path.Join("/box", name)+"="+source+":noexec")
+	}
+	return args, nil
 }

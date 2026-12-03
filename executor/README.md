@@ -110,7 +110,10 @@ ISOLATE_BOXES_ROOT=/var/lib/isolate/
 
 If `ISOLATE_BOXES_ROOT` is wrong, every execution fails with status `IE`. The
 service writes input files directly into `<ISOLATE_BOXES_ROOT>/<box-id>/box/`,
-so it also needs read/write access there. You can run
+so it also needs read/write access there. (It also makes each box `0711` when
+it mounts [input files](#input-files): with a non-root executor, isolate mounts
+them with the executor's permissions after giving the box to the sandbox
+user.) You can run
 `isolate-check-environment` (shipped with isolate) to check the host setup.
 
 ### Docker
@@ -229,19 +232,20 @@ uploaded again on the next `409`. See [docs/API.md § Input files](docs/API.md#i
 
 Things to keep in mind:
 
-- **Memory and disk.** Input files are **copied** into each sandbox's box
-  root. With the Docker setup that is a tmpfs, so they use RAM while a case
-  runs. Within one sandbox, a file shared by several cases (a set-level file
-  in a `medium` batch) is copied once and hard-linked for the other cases. In
-  `high`, every case's sandbox gets its own copy. Leave enough room in the box
-  root for `CONCURRENT_EXEC_LIMIT` sandboxes with their files.
-- **Read-only.** Input files have mode `0444`, so writing to them fails with
-  `PermissionError`. The working directory is writable, so programs can still
-  create files there. In a `medium` batch, the cases' copies of a shared file
-  are hard links. A program that deliberately `chmod`s its copy and changes
-  it (possible when isolate runs in user-namespace mode as a non-root user,
-  where box files belong to the sandbox user) changes it for the other cases
-  of that batch too. Use `high` where that matters.
+- **Mounted, not copied.** Each input file is bind-mounted **read-only**
+  from the cache into the sandbox, one mount per file and case. Nothing is
+  copied into the box root, so input files don't use box (tmpfs) space, and
+  all sandboxes share one copy in the page cache. Setting up the mounts costs
+  about 0.1 ms per file per case: a 64-case `medium` batch with 32 files per
+  case starts about 0.16 s later.
+- **Read-only.** A program can't modify, replace, rename or delete an input
+  file, or make it writable: writing fails with `PermissionError`, and
+  `chmod`, `unlink`, `rename`, remounting and so on fail too. All mounts point
+  at the cached file itself, so this is what keeps one submission from
+  changing the files every other submission sees. The working directory is
+  writable, so programs can still create files there.
+- **File names** can't contain `:` or `=` (isolate's `--dir` syntax), and
+  neither can `FILE_CACHE_PATH`.
 - **Unit tests.** Each test changes into its directory before importing the
   submission and running its script, and changes back afterwards. In `low`,
   the submission is imported only once, by the first test, so module-level
@@ -266,7 +270,7 @@ Things to keep in mind:
 │   │   ├── stdio.go             # Stdio sets (medium / high)
 │   │   ├── unit.go              # Unit sets (low / medium / high)
 │   │   ├── batch.go             # Shared medium-isolation batch execution
-│   │   ├── files.go             # Placing input files in the sandbox (per-case directories, hard links)
+│   │   ├── files.go             # Placing input files in the sandbox (per-case directories, read-only mounts)
 │   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
 │   │   ├── schema.go            # Request/response types + zog validation schemas
 │   │   └── config.go            # Interpreter paths, versions, request caps, limit defaults & maxima

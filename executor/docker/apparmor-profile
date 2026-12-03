@@ -4,7 +4,8 @@
 # github.com/moby/profiles/apparmor/template.go), with one change: Docker's
 # profile denies all mounts, but isolate builds each sandbox in a private mount
 # namespace with a tmpfs root, bind mounts and a fresh /proc. Those mount
-# operations are allowed here; everything else matches docker-default.
+# operations are allowed here, including the read-only bind mounts of input
+# files from the executor's file cache; everything else matches docker-default.
 #
 # Load it on the host (once per boot, or install it under /etc/apparmor.d/):
 #
@@ -54,6 +55,13 @@ profile nextgen-executor flags=(attach_disconnected,mediate_deleted) {
   mount fstype=proc -> /var/lib/isolate/**,
   # Bind mounts of the box and system directories (/usr, /lib, ...).
   mount options in (bind, rbind, nosuid, nodev, noexec, ro, rw) -> /var/lib/isolate/**,
+  # Input files: each file from the executor's file cache (FILE_CACHE_PATH,
+  # default /var/cache/nextgen-ai-executor/files) is bound onto a placeholder
+  # file in the box with --dir=/box/...=<cached file>:noexec, then remounted
+  # read-only, nosuid, nodev, noexec. The rule above already allows any
+  # source; this one is explicit so that input files keep working if that
+  # rule is ever narrowed. Update the path if you change FILE_CACHE_PATH.
+  mount options in (bind, rbind, nosuid, nodev, noexec, ro) /var/cache/nextgen-ai-executor/files/* -> /var/lib/isolate/**,
   # Each mount is followed by a remount to apply its flags.
   remount /var/lib/isolate/**,
   # --- end isolate ---

@@ -8,8 +8,8 @@ import (
 	"nextgen-ai-executor/executor/src/sandbox"
 )
 
-// Input files (see ExecFile) come from the file cache and are placed in each
-// case's working directory:
+// Input files (see ExecFile) come from the file cache and are bind-mounted
+// read-only, one mount per file, into each case's working directory:
 //
 //   - high isolation: the box itself (/box), next to submission.py;
 //   - medium and low isolation: cases/<i> inside the box, one directory per
@@ -17,15 +17,9 @@ import (
 //     without input files, and runs (or, for unit tests, its test runs) with
 //     it as the working directory.
 //
-// Input files are read-only (0444) and the working directories writable.
-
-// inputFilePerm is the mode of input files in the box. Copies of the same file
-// within a box are hard links, so it must not be writable, not even by the
-// owner: with isolate in user-namespace mode (setuid isolate with subid_user,
-// executor not running as root), files the executor writes into the box are
-// owned by the sandbox user. That owner could still chmod a file and change
-// it; only the other cases of the same medium batch would see that.
-const inputFilePerm = 0444
+// Nothing is copied into the box, and the program can't change, replace or
+// delete the files (see sandbox.ExecOptions.ReadOnlyFiles). The working
+// directories are writable.
 
 // caseDir is the working directory of case i of a medium batch or low set,
 // relative to the box.
@@ -76,23 +70,14 @@ func (d *ExecData) fileHashes() []string {
 	return hashes
 }
 
-// boxFiles collects the input files of one sandbox. The first use of each
-// cached file is copied from the cache; later uses in the same box are hard
-// links to that copy, so a file shared by the cases of a batch takes up space
-// only once.
+// boxFiles collects the input files and working directories of one sandbox.
 type boxFiles struct {
 	dirs  []string
-	paths map[string]sandbox.ExecFilePath
-	links map[string]string
-	first map[string]string // sha256 -> path of its copy in the box
+	files map[string]string // path in the box -> cached file
 }
 
 func newBoxFiles() *boxFiles {
-	return &boxFiles{
-		paths: map[string]sandbox.ExecFilePath{},
-		links: map[string]string{},
-		first: map[string]string{},
-	}
+	return &boxFiles{files: map[string]string{}}
 }
 
 // add puts files into dir (relative to the box; "" is the box itself). A
@@ -102,28 +87,19 @@ func (b *boxFiles) add(dir string, files []ExecFile) {
 		b.dirs = append(b.dirs, dir)
 	}
 	for _, f := range files {
-		name := path.Join(dir, f.Path)
-		if target, ok := b.first[f.Sha256]; ok {
-			b.links[name] = target
-			continue
-		}
-		b.first[f.Sha256] = name
-		b.paths[name] = sandbox.ExecFilePath{Path: filecache.Path(f.Sha256), Perm: inputFilePerm}
+		b.files[path.Join(dir, f.Path)] = filecache.Path(f.Sha256)
 	}
 }
 
-// apply adds the collected files to options. InputFilePaths must already be set.
+// apply adds the collected directories and files to options.
 func (b *boxFiles) apply(options *sandbox.ExecOptions) {
 	options.Dirs = append(options.Dirs, b.dirs...)
-	for name, p := range b.paths {
-		options.InputFilePaths[name] = p
-	}
-	if len(b.links) > 0 {
-		if options.InputFileLinks == nil {
-			options.InputFileLinks = map[string]string{}
+	if len(b.files) > 0 {
+		if options.ReadOnlyFiles == nil {
+			options.ReadOnlyFiles = map[string]string{}
 		}
-		for name, target := range b.links {
-			options.InputFileLinks[name] = target
+		for name, source := range b.files {
+			options.ReadOnlyFiles[name] = source
 		}
 	}
 }
