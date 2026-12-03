@@ -10,7 +10,8 @@
 //	go test ./tests/ -v
 //
 // To test an already running executor instead (e.g. the Docker container),
-// set EXECUTOR_TEST_URL, and PYTHON_AVAILABLE_VERSIONS to its Python version:
+// set EXECUTOR_TEST_URL, PYTHON_AVAILABLE_VERSIONS to its Python version and,
+// if it isn't the default (mount), INPUT_FILE_MODE to its input file mode:
 //
 //	EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 //
@@ -43,14 +44,16 @@ var (
 	repoRoot      string
 	binaryPath    string
 	pythonVersion string
+	inputFileMode string // INPUT_FILE_MODE of the default server
 	defaultServer *server
 	lowAvailable  bool
 )
 
 type server struct {
-	url string
-	cmd *exec.Cmd
-	log *bytes.Buffer
+	url  string
+	cmd  *exec.Cmd
+	log  *bytes.Buffer
+	done chan struct{} // closed when the process has exited
 }
 
 func TestMain(m *testing.M) {
@@ -73,6 +76,7 @@ func run(m *testing.M) int {
 	}
 
 	pythonVersion = strings.Split(lookup("PYTHON_AVAILABLE_VERSIONS", "3.13"), ",")[0]
+	inputFileMode = lookup("INPUT_FILE_MODE", "mount")
 
 	if externalURL := os.Getenv("EXECUTOR_TEST_URL"); externalURL != "" {
 		defaultServer = &server{url: strings.TrimSuffix(externalURL, "/")}
@@ -170,31 +174,39 @@ func startServer(overrides map[string]string) (*server, error) {
 		return nil, err
 	}
 
-	s := &server{url: fmt.Sprintf("http://127.0.0.1:%d", port), cmd: cmd, log: logBuf}
+	s := &server{url: fmt.Sprintf("http://127.0.0.1:%d", port), cmd: cmd, log: logBuf, done: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(s.done) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
 			conn.Close()
 			return s, nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-s.done:
+			return nil, fmt.Errorf("server exited during startup; log:\n%s", logBuf.String())
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 	s.stop()
 	return nil, fmt.Errorf("server did not start; log:\n%s", logBuf.String())
 }
 
 func (s *server) stop() {
-	if s.cmd == nil || s.cmd.ProcessState != nil {
+	if s.cmd == nil {
+		return
+	}
+	select {
+	case <-s.done:
 		return // already exited
+	default:
 	}
 	_ = s.cmd.Process.Signal(os.Interrupt)
-	done := make(chan struct{})
-	go func() { _ = s.cmd.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-s.done:
 	case <-time.After(15 * time.Second):
 		_ = s.cmd.Process.Kill()
-		<-done
+		<-s.done
 	}
 }
 
@@ -652,10 +664,8 @@ func TestGracefulShutdown(t *testing.T) {
 				t.Fatal("no response")
 			}
 
-			exited := make(chan error, 1)
-			go func() { exited <- s.cmd.Wait() }()
 			select {
-			case <-exited:
+			case <-s.done:
 			case <-time.After(10 * time.Second):
 				t.Fatalf("server did not exit; log:\n%s", s.log.String())
 			}

@@ -161,6 +161,7 @@ precedence. All values are read **once at startup**.
 | `FILE_CACHE_PATH` | `/var/cache/nextgen-ai-executor/files` | Directory of the [input file cache](#input-files). Unlike `TEMP_PATH`, it is kept across restarts (only its `.tmp` subdirectory, holding interrupted uploads, is cleared). Must not be shared with another executor. |
 | `FILE_CACHE_MAX_SIZE` | `10G` | Total size of the cached files. When an upload doesn't fit, the least recently used files that no running request uses are deleted. |
 | `FILE_MAX_SIZE` | `1G` | Maximum size of one uploaded file. |
+| `INPUT_FILE_MODE` | `mount` | How [input files](#input-files) get into the sandbox: `mount` (read-only bind mounts, checked at startup) or `copy` (read-only copies in the box). Any other value aborts startup. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
 | `PYTHON_AVAILABLE_VERSIONS` | `3.13` | Comma-separated list of accepted `version` values (no spaces). |
 | `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit). |
@@ -230,22 +231,49 @@ have to track what the executor has cached. Files that were evicted, or lost
 when the executor was redeployed without its cache volume, are simply
 uploaded again on the next `409`. See [docs/API.md § Input files](docs/API.md#input-files).
 
-Things to keep in mind:
+### Input file modes
 
-- **Mounted, not copied.** Each input file is bind-mounted **read-only**
-  from the cache into the sandbox, one mount per file and case. Nothing is
-  copied into the box root, so input files don't use box (tmpfs) space, and
-  all sandboxes share one copy in the page cache. Setting up the mounts costs
-  about 0.1 ms per file per case: a 64-case `medium` batch with 32 files per
-  case starts about 0.16 s later.
-- **Read-only.** A program can't modify, replace, rename or delete an input
-  file, or make it writable: writing fails with `PermissionError`, and
-  `chmod`, `unlink`, `rename`, remounting and so on fail too. All mounts point
-  at the cached file itself, so this is what keeps one submission from
-  changing the files every other submission sees. The working directory is
-  writable, so programs can still create files there.
+`INPUT_FILE_MODE` selects how the files get into the sandbox. In both modes
+the working directory is writable, so programs can create files next to the
+input files.
+
+**`mount` (default).** Each input file is bind-mounted **read-only** from the
+cache into the sandbox, one mount per file and case.
+
+- Nothing is copied into the box root, so input files don't use box (tmpfs)
+  space, and all sandboxes share one copy in the page cache.
+- Setting up the mounts costs about 0.1 ms per file per case: a 64-case
+  `medium` batch with 32 files per case starts about 0.16 s later.
+- A program can't modify, replace, rename or delete an input file, or make it
+  writable. Writing fails with `PermissionError`, and `chmod`, `unlink`,
+  `rename`, remounting and so on fail too. All mounts point at the cached
+  file itself, so this is what keeps one submission from changing the files
+  every other submission sees.
+- It binds single files with isolate's directory rules (`--dir`), which
+  isolate documents for directories only. It works with isolate 2.7, but a
+  future version could drop it. So at startup the executor bind-mounts a
+  probe file into a sandbox and refuses to start, with a message suggesting
+  `copy`, if that fails. The check takes about 20 ms.
+
+**`copy`.** The behaviour before `mount` existed. Each distinct file is copied
+into the sandbox once and hard-linked for the other cases in it, with mode
+`0444`.
+
+- Copies use box space (RAM, with the Docker tmpfs setup): in `high`, every
+  running case holds its own copy.
+- Writing to a file fails with `PermissionError`. But when isolate runs
+  setuid with a non-root executor, box files belong to the sandbox user, so a
+  program can `chmod` its copy and change it, or delete it. In a `medium`
+  batch, the change shows for the other cases of the batch, since the copies
+  are hard links. The cached file itself is never affected. With the Docker
+  setup (root), the copies can't be changed.
+- Use it if `mount` doesn't work on your system.
+
+Other things to keep in mind:
+
 - **File names** can't contain `:` or `=` (isolate's `--dir` syntax), and
-  neither can `FILE_CACHE_PATH`.
+  neither can `FILE_CACHE_PATH`. This applies in both modes, so requests
+  don't depend on the mode.
 - **Unit tests.** Each test changes into its directory before importing the
   submission and running its script, and changes back afterwards. In `low`,
   the submission is imported only once, by the first test, so module-level
@@ -270,7 +298,8 @@ Things to keep in mind:
 │   │   ├── stdio.go             # Stdio sets (medium / high)
 │   │   ├── unit.go              # Unit sets (low / medium / high)
 │   │   ├── batch.go             # Shared medium-isolation batch execution
-│   │   ├── files.go             # Placing input files in the sandbox (per-case directories, read-only mounts)
+│   │   ├── files.go             # Placing input files in the sandbox (per-case directories, mounts or copies)
+│   │   ├── check.go             # Startup check that input files can be bind-mounted (INPUT_FILE_MODE=mount)
 │   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
 │   │   ├── schema.go            # Request/response types + zog validation schemas
 │   │   └── config.go            # Interpreter paths, versions, request caps, limit defaults & maxima
@@ -327,8 +356,14 @@ tests at it:
 EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 ```
 
+If that executor uses `INPUT_FILE_MODE=copy`, set it for the tests too. The
+input file tests check different guarantees in each mode. Without
+`EXECUTOR_TEST_URL`, the tests use the default server's mode (from the
+environment or `.env`), and also start a server in the other mode to test it.
+
 The tests that need their own server (box-wait timeout, graceful shutdown,
-body and cache size limits, cache persistence) are skipped in that mode.
+body and cache size limits, cache persistence, the other input file mode and
+the startup check) are skipped in that mode.
 
 ---
 

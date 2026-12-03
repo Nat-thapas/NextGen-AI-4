@@ -18,6 +18,12 @@ type ConfigPath struct {
 	MatplotlibCache string
 }
 
+// Input file modes (INPUT_FILE_MODE), see files.go.
+const (
+	InputFileModeMount = "mount"
+	InputFileModeCopy  = "copy"
+)
+
 // Memory limits are address-space limits (RLIMIT_AS), not limits on actual
 // memory use. Libraries such as numpy and torch reserve far more address space
 // than they use (importing torchvision reserves ~1 GiB), hence the high values.
@@ -48,6 +54,9 @@ type ConfigLimitTypes struct {
 type ConfigType struct {
 	Path     ConfigPath
 	Versions []string
+	// InputFileMode is how input files get into the sandbox: InputFileModeMount
+	// or InputFileModeCopy.
+	InputFileMode string
 	// BatchSize is the maximum number of cases run together in one sandbox
 	// (medium isolation).
 	BatchSize int
@@ -95,7 +104,11 @@ var Config = ConfigType{
 		UnitColorConfTest: env.GetEnvWithDefault("PYTHON_UNIT_COLOR_CONFTEST_SCRIPT", "./helpers/python/unit_color_conftest.py"),
 		MatplotlibCache:   env.GetEnvWithDefault("PYTHON_MATPLOTLIB_CACHE_DIR", ""),
 	},
-	Versions:        strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.13"), ","),
+	Versions: strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.13"), ","),
+	InputFileMode: env.GetMappedEnvWithDefault("INPUT_FILE_MODE", InputFileModeMount, map[string]string{
+		InputFileModeMount: InputFileModeMount,
+		InputFileModeCopy:  InputFileModeCopy,
+	}),
 	BatchSize:       64,
 	MaxSets:         16,
 	MaxCasesPerSet:  1024,

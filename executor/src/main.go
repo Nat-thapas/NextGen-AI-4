@@ -26,6 +26,10 @@ func main() {
 	if err := filecache.Init(); err != nil {
 		log.Fatalf("failed to initialize file cache: %v\n", err)
 	}
+	if err := python.CheckInputFileMounts(context.Background()); err != nil {
+		log.Fatalf("input file check failed: %v\n", err)
+	}
+	logger.Logger.Info("input files", "mode", python.Config.InputFileMode)
 
 	// signalCtx is cancelled on SIGINT/SIGTERM and starts a graceful shutdown:
 	// stop accepting connections and wait up to SHUTDOWN_TIMEOUT for in-flight

@@ -159,13 +159,19 @@ Things to know when writing scripts:
   submission and running its script, and changes back afterwards. In `low`,
   the submission is imported only once (by the first test), so module-level
   code that reads files sees the first test's files.
-- Input files are **read-only bind mounts** of the cached files (mode `0444`,
-  `noexec`). Writing to one fails with `PermissionError`. `chmod`, `utime`,
-  deleting, renaming or replacing it, and unmounting or remounting it fail
-  with other `OSError`s (`EROFS`, `EBUSY`, `EPERM`, ...). The working
-  directory is writable, so new files can be created next to them.
-- Files are not copied into the sandbox and don't use its space. Each mount
-  adds roughly 0.1 ms to sandbox setup (one mount per file per case).
+- Writing to an input file fails with `PermissionError` (mode `0444`). The
+  working directory is writable, so new files can be created next to them.
+  The rest depends on the executor's `INPUT_FILE_MODE` (see the README's
+  [Input file modes](../README.md#input-file-modes)):
+  - `mount` (default): files are **read-only bind mounts** of the cached files
+    (`noexec`). `chmod`, `utime`, deleting, renaming or replacing them, and
+    unmounting or remounting them, fail with other `OSError`s (`EROFS`,
+    `EBUSY`, `EPERM`, ...). They don't use sandbox space. Each mount adds
+    roughly 0.1 ms to sandbox setup (one mount per file per case).
+  - `copy`: files are copied into the sandbox, once per sandbox, and
+    hard-linked for the other cases in it. Depending on the setup, a program
+    may be able to `chmod`, change or delete its copy. In `medium`, that
+    affects the other cases of its batch.
 
 ### Limits
 

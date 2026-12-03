@@ -58,7 +58,11 @@ type ExecOptions struct {
 	// is copied, and the program can't change them in any way. Neither path
 	// may contain ':' or '=' (isolate's --dir syntax); the key's directory
 	// must be created with Dirs or exist otherwise.
-	ReadOnlyFiles   map[string]string
+	ReadOnlyFiles map[string]string
+	// InputFileLinks are hard links to create after the input files: from
+	// value (an input file) to key, both relative to the box. Only link files
+	// the program can't write to, or a change through one name shows in all.
+	InputFileLinks  map[string]string
 	OutputFilePaths map[string]ExecFilePath // Copy from key to value
 	Limit           ExecLimit
 }
@@ -217,6 +221,15 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	if err := setupEG.Wait(); err != nil {
 		logger.Logger.Error("sandbox: failed to setup sandbox", "boxId", boxId, "error", err)
 		return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err)
+	}
+
+	for name, target := range options.InputFileLinks {
+		linkPath := filepath.Join(boxRoot, name)
+		targetPath := filepath.Join(boxRoot, target)
+		if err := os.Link(targetPath, linkPath); err != nil {
+			logger.Logger.Error("sandbox: failed to link input file", "boxId", boxId, "error", err, "targetPath", targetPath, "linkPath", linkPath)
+			return ExecResult{}, fmt.Errorf("failed to setup sandbox: failed to link input file: %w", err)
+		}
 	}
 
 	if len(options.ReadOnlyFiles) > 0 {

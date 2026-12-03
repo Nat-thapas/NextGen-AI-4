@@ -61,7 +61,9 @@ var (
 	total   int64
 )
 
-func tempDir() string { return filepath.Join(Config.Path, ".tmp") }
+// TempDir is a scratch directory inside the cache directory (on the same
+// filesystem), cleared at startup. Uploads in progress are written here.
+func TempDir() string { return filepath.Join(Config.Path, ".tmp") }
 
 // Path returns the path of a cached file. The file only exists while the
 // hash is cached; hold a lease from Acquire while using it.
@@ -78,11 +80,11 @@ func Init() error {
 		return fmt.Errorf("failed to create file cache directory at %s: %w", Config.Path, err)
 	}
 	// Leftovers of uploads interrupted by a restart.
-	if err := os.RemoveAll(tempDir()); err != nil {
-		return fmt.Errorf("failed to clean up file cache temp directory at %s: %w", tempDir(), err)
+	if err := os.RemoveAll(TempDir()); err != nil {
+		return fmt.Errorf("failed to clean up file cache temp directory at %s: %w", TempDir(), err)
 	}
-	if err := os.Mkdir(tempDir(), 0750); err != nil {
-		return fmt.Errorf("failed to create file cache temp directory at %s: %w", tempDir(), err)
+	if err := os.Mkdir(TempDir(), 0750); err != nil {
+		return fmt.Errorf("failed to create file cache temp directory at %s: %w", TempDir(), err)
 	}
 
 	dirEntries, err := os.ReadDir(Config.Path)
@@ -188,7 +190,7 @@ func Store(hash string, r io.Reader) (size int64, created bool, err error) {
 
 	maxSize := min(Config.MaxFileSize, Config.MaxSize)
 
-	tmp, err := os.CreateTemp(tempDir(), "upload-*")
+	tmp, err := os.CreateTemp(TempDir(), "upload-*")
 	if err != nil {
 		return 0, false, fmt.Errorf("failed to create temp file: %w", err)
 	}

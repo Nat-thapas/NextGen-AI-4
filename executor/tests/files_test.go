@@ -65,10 +65,17 @@ func upload(t testing.TB, s *server, content []byte) string {
 	return hash
 }
 
-// file uploads content and returns a file reference for a request.
+// file uploads content to the default server and returns a file reference
+// for a request.
 func file(t testing.TB, path string, content string) map[string]any {
 	t.Helper()
-	return map[string]any{"path": path, "sha256": upload(t, defaultServer, []byte(content))}
+	return fileOn(t, defaultServer, path, content)
+}
+
+// fileOn is file for server s.
+func fileOn(t testing.TB, s *server, path string, content string) map[string]any {
+	t.Helper()
+	return map[string]any{"path": path, "sha256": upload(t, s, []byte(content))}
 }
 
 func withFiles(m map[string]any, files ...map[string]any) map[string]any {
@@ -191,13 +198,15 @@ func TestFileValidation(t *testing.T) {
 	}
 }
 
-func TestFilesStdio(t *testing.T) {
-	shared := file(t, "shared.txt", "S")
+func TestFilesStdio(t *testing.T) { testFilesStdio(t, defaultServer) }
+
+func testFilesStdio(t *testing.T, s *server) {
+	shared := fileOn(t, s, "shared.txt", "S")
 	binary := make([]byte, 256*1024)
 	for i := range binary {
 		binary[i] = byte(i * 7)
 	}
-	binaryRef := map[string]any{"path": "blob.bin", "sha256": upload(t, defaultServer, binary)}
+	binaryRef := map[string]any{"path": "blob.bin", "sha256": upload(t, s, binary)}
 
 	submission := "import hashlib, os\n" +
 		"data = open('data.txt').read() if os.path.exists('data.txt') else '-'\n" +
@@ -211,13 +220,13 @@ func TestFilesStdio(t *testing.T) {
 				"isolation_level": level,
 				"files":           []any{shared},
 				"cases": []any{
-					withFiles(input(""), file(t, "data.txt", "A")),
-					withFiles(input(""), file(t, "data.txt", "B"), file(t, "shared.txt", "override")),
+					withFiles(input(""), fileOn(t, s, "data.txt", "A")),
+					withFiles(input(""), fileOn(t, s, "data.txt", "B"), fileOn(t, s, "shared.txt", "override")),
 					input(""),
 					withFiles(input(""), binaryRef),
 				},
 			}
-			res := mustExecute(t, defaultServer, map[string]any{"version": pythonVersion, "submission": submission, "stdio_sets": []any{set}})
+			res := mustExecute(t, s, map[string]any{"version": pythonVersion, "submission": submission, "stdio_sets": []any{set}})
 			want := []string{"S|A|-\n", "override|B|-\n", "S|-|-\n", "S|-|" + sha(binary) + "\n"}
 			for i, r := range res.StdioSets[0] {
 				expectStatus(t, r, "OK")
@@ -229,7 +238,9 @@ func TestFilesStdio(t *testing.T) {
 	}
 }
 
-func TestFilesUnit(t *testing.T) {
+func TestFilesUnit(t *testing.T) { testFilesUnit(t, defaultServer) }
+
+func testFilesUnit(t *testing.T, s *server) {
 	submission := "import os\n" +
 		"INITIAL = open('data.txt').read() if os.path.exists('data.txt') else None\n" +
 		"def read(name):\n    return open(name).read()\n"
@@ -242,23 +253,23 @@ func TestFilesUnit(t *testing.T) {
 			t.Parallel()
 
 			check := func(want string) string {
-				s := fmt.Sprintf("assert submission.read('data.txt') == %q\nassert open('shared.txt').read() == 'S'", want)
+				code := fmt.Sprintf("assert submission.read('data.txt') == %q\nassert open('shared.txt').read() == 'S'", want)
 				// In low isolation the submission is imported once, by the first test.
 				if level != "low" {
-					s += fmt.Sprintf("\nassert submission.INITIAL == %q", want)
+					code += fmt.Sprintf("\nassert submission.INITIAL == %q", want)
 				}
-				return s
+				return code
 			}
 			set := map[string]any{
 				"isolation_level": level,
-				"files":           []any{file(t, "shared.txt", "S")},
+				"files":           []any{fileOn(t, s, "shared.txt", "S")},
 				"cases": []any{
-					withFiles(script(check("A")), file(t, "data.txt", "A")),
-					withFiles(script(check("B")), file(t, "data.txt", "B")),
-					withFiles(script("assert submission.read('data.txt') == 'wrong'"), file(t, "data.txt", "C")),
+					withFiles(script(check("A")), fileOn(t, s, "data.txt", "A")),
+					withFiles(script(check("B")), fileOn(t, s, "data.txt", "B")),
+					withFiles(script("assert submission.read('data.txt') == 'wrong'"), fileOn(t, s, "data.txt", "C")),
 				},
 			}
-			res := mustExecute(t, defaultServer, map[string]any{"version": pythonVersion, "submission": submission, "unit_sets": []any{set}})
+			res := mustExecute(t, s, map[string]any{"version": pythonVersion, "submission": submission, "unit_sets": []any{set}})
 			r := res.UnitSets[0]
 			expectPassed(t, r[0], true)
 			expectPassed(t, r[1], true)
@@ -271,10 +282,29 @@ func TestFilesUnit(t *testing.T) {
 	}
 }
 
-// Input files are read-only bind mounts of the cached files: no way to change,
-// replace or remove them from inside the sandbox. The working directory is
+// In mount mode, input files are read-only bind mounts of the cached files:
+// no way to change, replace or remove them from inside the sandbox. In copy
+// mode they are read-only copies; only writing to them directly is blocked
+// everywhere (with setuid isolate, a program can chmod or delete its copy).
+// Either way the cached file never changes, and the working directory is
 // writable.
-func TestFilesReadOnly(t *testing.T) {
+func TestFilesReadOnly(t *testing.T) { testFilesReadOnly(t, defaultServer, inputFileMode) }
+
+// readOnlyCopySubmission checks what copy mode guarantees in every setup.
+const readOnlyCopySubmission = `import os
+def attempt(f):
+    try:
+        f()
+        return "CHANGED"
+    except OSError:
+        return "blocked"
+print(attempt(lambda: open("shared.txt", "a").write("changed")), attempt(lambda: os.truncate("shared.txt", 0)))
+open("out.txt", "w").write("mine")
+print(open("out.txt").read(), open("shared.txt").read())
+print("mounted" if os.stat("shared.txt").st_dev != os.stat(".").st_dev else "copied")
+`
+
+func testFilesReadOnly(t *testing.T, s *server, mode string) {
 	submission := `import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)
 def check(call):
@@ -306,7 +336,10 @@ print(open("out.txt").read(), open("shared.txt").read())
 print("mounted" if os.stat("shared.txt").st_dev != os.stat(".").st_dev else "copied")
 `
 	want := strings.Repeat("blocked ", 9) + "blocked\nmine S\nmounted\n"
-	shared := file(t, "shared.txt", "S")
+	if mode == "copy" {
+		submission, want = readOnlyCopySubmission, "blocked blocked\nmine S\ncopied\n"
+	}
+	shared := fileOn(t, s, "shared.txt", "S")
 	for _, level := range []string{"medium", "high"} {
 		t.Run(level, func(t *testing.T) {
 			set := map[string]any{
@@ -314,7 +347,7 @@ print("mounted" if os.stat("shared.txt").st_dev != os.stat(".").st_dev else "cop
 				"files":           []any{shared},
 				"cases":           []any{input(""), input("")},
 			}
-			res := mustExecute(t, defaultServer, map[string]any{"version": pythonVersion, "submission": submission, "stdio_sets": []any{set}})
+			res := mustExecute(t, s, map[string]any{"version": pythonVersion, "submission": submission, "stdio_sets": []any{set}})
 			for i, r := range res.StdioSets[0] {
 				expectStatus(t, r, "OK")
 				if r.Output != want {
@@ -324,10 +357,55 @@ print("mounted" if os.stat("shared.txt").st_dev != os.stat(".").st_dev else "cop
 		})
 	}
 
-	// Every mount is the cached file itself, so any change would show here.
-	res := mustExecute(t, defaultServer, stdioRequest("print(open('shared.txt').read())", "high", nil, withFiles(input(""), shared)))
+	// In mount mode every mount is the cached file itself, so any change would show here.
+	res := mustExecute(t, s, stdioRequest("print(open('shared.txt').read())", "high", nil, withFiles(input(""), shared)))
 	if r := res.StdioSets[0][0]; r.Output != "S\n" {
 		t.Errorf("cached file changed: %+v", r)
+	}
+}
+
+// TestInputFileModeOther runs the input file tests in the mode the default
+// server doesn't use.
+func TestInputFileModeOther(t *testing.T) {
+	if isExternal() {
+		t.Skip("needs its own server")
+	}
+	other := "copy"
+	if inputFileMode == "copy" {
+		other = "mount"
+	}
+	s, err := startServer(map[string]string{"INPUT_FILE_MODE": other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.stop()
+	t.Run(other+"/stdio", func(t *testing.T) { testFilesStdio(t, s) })
+	t.Run(other+"/unit", func(t *testing.T) { testFilesUnit(t, s) })
+	t.Run(other+"/read-only", func(t *testing.T) { testFilesReadOnly(t, s, other) })
+}
+
+// In mount mode the executor checks at startup that it can bind-mount files,
+// and refuses to start otherwise.
+func TestInputFileModeStartupCheck(t *testing.T) {
+	if isExternal() {
+		t.Skip("needs its own server")
+	}
+	// A broken isolate stands in for one that can't bind-mount files.
+	_, err := startServer(map[string]string{"INPUT_FILE_MODE": "mount", "ISOLATE_PATH": "/bin/false"})
+	if err == nil || !strings.Contains(err.Error(), "set INPUT_FILE_MODE=copy") {
+		t.Errorf("mount mode with a broken isolate: want a startup failure suggesting copy mode, got: %v", err)
+	}
+
+	// Copy mode doesn't check.
+	s, err := startServer(map[string]string{"INPUT_FILE_MODE": "copy", "ISOLATE_PATH": "/bin/false"})
+	if err != nil {
+		t.Errorf("copy mode should start without the check: %v", err)
+	} else {
+		s.stop()
+	}
+
+	if _, err := startServer(map[string]string{"INPUT_FILE_MODE": "bogus"}); err == nil {
+		t.Errorf("an invalid INPUT_FILE_MODE should stop startup")
 	}
 }
 
