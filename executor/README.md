@@ -182,7 +182,7 @@ environment variables. See [docs/API.md § Limits](docs/API.md#limits).
 | Level | Stdio sets | Unit sets | How it runs |
 |---|:-:|:-:|---|
 | `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) |
-| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` forks one process per case and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user. |
+| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
 | `high` | ✅ | ✅ | **One sandbox per case.** Strongest isolation and the most accurate measurements, but slowest, and it uses the most boxes. |
 
 All sets and batches in a request run concurrently. They queue for the shared

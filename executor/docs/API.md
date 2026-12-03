@@ -174,26 +174,54 @@ many cases run in parallel):
 |---|---|---|---|---|---|---|---|
 | CPU time | 0.07 s | 0.08 s | 0.3 s | 0.3 s | 0.7 s | 1.2 s | 2.2 s |
 
-Measured with the defaults (24-core machine): 10 cases importing torchvision
-take up to ~2.3 s of CPU time each in `medium` and ~3.5 s in `high`. A full
-64-case `medium` batch takes up to ~4.4 s, close to the 5 s default. Code that
+In `high`, every case pays this cost: 10 cases importing torchvision take up
+to ~3.5 s of CPU time each (24-core machine, defaults). In `medium`, the batch
+runner usually imports these packages once for the whole batch (see
+[pre-importing](#medium-preimport) below), so cases barely pay it. Code that
 does real work on top of importing torch/torchvision may need a higher
 `time.cpu`. A case stuck in an infinite loop runs for 5 s of CPU time (up to
 20 s of wall time) before it gets `TLE`.
 
 > In `medium`, a batch runs up to 64 cases **in parallel inside one sandbox**.
-> - The set-level `time.cpu` only counts the batch runner itself, not the
->   cases. The set-level **wall** limit is what bounds the whole batch, so it
->   must exceed the slowest case's run time, with all cases competing for the
->   CPU.
+> - <a id="medium-preimport"></a>**Pre-importing.** Before forking the cases,
+>   the batch runner imports the packages among numpy, pandas, scipy, sklearn,
+>   cv2, matplotlib, torch and torchvision that the submission (or, for unit
+>   sets, a test script) imports. The cases inherit them, so their own
+>   `import` is just a lookup. Only `import` statements written in the code are
+>   found (not `importlib`, `__import__` or code passed through stdin), and a
+>   failed pre-import is ignored (the case then imports the package itself and
+>   reports any error). This favours speed over isolation:
+>   - the import time counts towards the set-level `time.cpu` (once per batch;
+>     all eight packages take 5–7 s) instead of each case's `time.cpu`, so
+>     `time` is lower than in `high` for the same code;
+>   - pages shared with the runner may not count towards a case's reported
+>     `memory`, so it can also be lower than in `high`;
+>   - import-time side effects and warnings happen once, in the runner, and
+>     don't appear in the cases' output.
+>
+>   64 cases that import a package and add two numbers (24-core machine):
+>
+>   | Package | Batch wall time, before → after | Case CPU time, before → after |
+>   |---|---|---|
+>   | numpy | 0.29 s → 0.14 s | 0.075 s → 0.002 s |
+>   | pandas | 1.13 s → 0.38 s | 0.37 s → 0.004 s |
+>   | scikit-learn | 4.38 s → 1.16 s | 1.55 s → 0.005 s |
+>   | torch | 4.90 s → 1.34 s | 1.72 s → 0.006 s |
+>
+> - The set-level `time.cpu` only counts the batch runner itself (including
+>   its pre-imports), not the cases. The set-level **wall** limit is what
+>   bounds the whole batch, so it must exceed the runner's pre-imports plus
+>   the slowest case's run time, with all cases competing for the CPU.
 > - `memory` limits apply **per process**, so a batch can use up to 64 × the
->   case's actual memory. Importing torch uses ~230 MiB and torchvision
->   ~350 MiB, so a full batch of torchvision cases needs ~22 GiB of RAM.
->   Size the server (and `CONCURRENT_EXEC_LIMIT`) for the worst case across
->   all concurrent sets, or use `high` for memory-heavy code. When the server
->   runs out of RAM and swaps, cases get `TLE` from their wall limit even
->   though their CPU time is within limits: 8 sets × 10 torchvision cases
->   (~28 GiB) on a 15 GiB machine made 78 of 80 cases `TLE`.
+>   case's actual memory. Pre-imported packages are shared copy-on-write, but
+>   code that isn't pre-imported is not: importing torch uses ~230 MiB and
+>   torchvision ~350 MiB per case, so a full batch of torchvision cases
+>   importing it themselves needs ~22 GiB of RAM. Size the server (and
+>   `CONCURRENT_EXEC_LIMIT`) for the worst case across all concurrent sets, or
+>   use `high` for memory-heavy code. When the server runs out of RAM and
+>   swaps, cases get `TLE` from their wall limit even though their CPU time is
+>   within limits: 8 sets × 10 torchvision cases (~28 GiB) on a 15 GiB machine
+>   made 78 of 80 cases `TLE`.
 > - If the batch as a whole hits its set-level limit, the cases that hadn't
 >   finished get that status (`TLE`, `MLE` or `OLE`). Cases that already
 >   finished keep their own results.

@@ -866,6 +866,93 @@ func TestScientificTypicalSet(t *testing.T) {
 	}
 }
 
+// preimportSubmission imports every package the medium batch runner
+// pre-imports (and the submodules scientificPrograms use), so the runner
+// imports them all before forking, then runs the program given on stdin.
+const preimportSubmission = `
+import cv2
+import matplotlib.pyplot
+import numpy
+import pandas
+import torch
+import torchvision
+from scipy import optimize, sparse
+from sklearn.datasets import load_iris
+from sklearn.linear_model import LogisticRegression
+from torchvision.transforms import v2
+import sys
+exec(sys.stdin.read())
+`
+
+// The medium batch runner pre-imports the packages before forking the cases.
+// None of them may leave the forked cases broken (e.g. deadlocked by threads
+// started in the runner), so run every scientific program, several times each,
+// in one batch.
+func TestScientificPreimportStdio(t *testing.T) {
+	requireScientific(t)
+	const repeat = 3
+	var cases []map[string]any
+	for range repeat {
+		for _, p := range scientificPrograms {
+			cases = append(cases, scientificCase(p.name, p.program))
+		}
+	}
+	// The runner imports everything itself: 5-7 s of CPU time.
+	setLimit := map[string]any{"time": map[string]any{"cpu": 15}}
+	res := mustExecute(t, defaultServer, stdioRequest(preimportSubmission, "medium", setLimit, cases...))
+	for i, r := range res.StdioSets[0] {
+		p := scientificPrograms[i%len(scientificPrograms)]
+		t.Run(fmt.Sprintf("%s/%d", p.name, i/len(scientificPrograms)), func(t *testing.T) {
+			expectStatus(t, r, "OK")
+			if r.Status == "OK" && r.Output != p.want {
+				t.Errorf("output = %q, want %q", r.Output, p.want)
+			}
+		})
+	}
+}
+
+// Medium batches pre-import the allowed packages that the submission (or, for
+// unit sets, a test script) imports; high isolation doesn't.
+func TestScientificPreimport(t *testing.T) {
+	requireScientific(t)
+	// Checks whether torch was already imported before its import statement.
+	const stdioSubmission = `
+import sys
+preloaded = "torch" in sys.modules
+import torch
+print(preloaded, int(torch.tensor([1, 2]).sum()))
+`
+	// The submission imports nothing heavy; only the test script imports pandas.
+	const unitScript = `
+import sys
+preloaded = "pandas" in sys.modules
+import pandas as pd
+assert int(pd.Series([submission.x, 2]).sum()) == 3
+assert preloaded == (submission.level == "medium")
+`
+	setLimit := map[string]any{"time": map[string]any{"cpu": 15}}
+	for _, level := range []string{"medium", "high"} {
+		t.Run(level, func(t *testing.T) {
+			t.Parallel()
+			t.Run("stdio", func(t *testing.T) {
+				res := mustExecute(t, defaultServer, stdioRequest(stdioSubmission, level, setLimit, withLimit(input(""), torchLimit)))
+				r := res.StdioSets[0][0]
+				expectStatus(t, r, "OK")
+				want := fmt.Sprintf("%s 3\n", map[string]string{"medium": "True", "high": "False"}[level])
+				if r.Status == "OK" && r.Output != want {
+					t.Errorf("output = %q, want %q", r.Output, want)
+				}
+			})
+			t.Run("unit", func(t *testing.T) {
+				submission := fmt.Sprintf("x = 1\nlevel = %q\n", level)
+				res := mustExecute(t, defaultServer, unitRequest(submission, level, setLimit, script(unitScript)))
+				expectStatus(t, res.UnitSets[0][0], "OK")
+				expectPassed(t, res.UnitSets[0][0], true)
+			})
+		})
+	}
+}
+
 // Allocation failures under the address-space limit are reported as MLE.
 func TestScientificMemoryLimit(t *testing.T) {
 	requireScientific(t)

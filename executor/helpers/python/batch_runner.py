@@ -12,8 +12,16 @@ Modes (``config["mode"]``):
   input file on stdin. stdout and stderr go to the case's output file.
 - ``unit``: each child runs ``pytest`` on one test function
   (``submission_test.py::<name>``). Output goes to the case's output file.
+
+Before forking, the parent imports the heavy packages (see ``PREIMPORT_PACKAGES``)
+that the submission (and, in unit mode, the test scripts) import, so that the
+children inherit them instead of each importing them again. This trades some
+isolation for speed: import-time side effects and warnings happen once in the
+parent, and the import time no longer counts towards each case's CPU time.
 """
 
+import ast
+import importlib
 import json
 import os
 import resource
@@ -33,6 +41,17 @@ TIMEOUT_CHECK_INTERVAL = 0.1  # seconds
 SETUP_ERROR_SIGNAL = signal.SIGUSR2
 
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+# Top-level packages that the parent pre-imports when the code imports them.
+# Only packages that are slow to import and don't start threads at import time
+# belong here: the parent forks after importing them, and forking a process
+# with threads can deadlock the children.
+PREIMPORT_PACKAGES = frozenset(
+    {"numpy", "pandas", "scipy", "sklearn", "cv2", "matplotlib", "torch", "torchvision"}
+)
+
+# Unit-mode test scripts (a JSON list of strings), see unit_test_module.py.
+UNIT_TESTS_PATH = "tests.json"
 
 
 class TimeLimit(typing.TypedDict):
@@ -175,6 +194,46 @@ def run_unit_child(case: Case) -> typing.NoReturn:
     os._exit(int(code))
 
 
+def find_imports(source: str) -> dict[str, list[str]]:
+    """Find absolute imports of allowed packages: module -> names imported from it."""
+    try:
+        tree = ast.parse(source)
+    except Exception:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), RecursionError, ...
+        return {}
+
+    imports: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.setdefault(alias.name, [])
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names = imports.setdefault(node.module, [])
+            names.extend(alias.name for alias in node.names if alias.name != "*")
+    return {
+        module: names
+        for module, names in imports.items()
+        if module.partition(".")[0] in PREIMPORT_PACKAGES
+    }
+
+
+def preimport(sources: list[str]) -> None:
+    """Import the allowed packages the sources import, so children inherit them. Best-effort."""
+    for source in sources:
+        for module, names in find_imports(source).items():
+            try:
+                importlib.import_module(module)
+            except BaseException:  # noqa: BLE001, S112  # the child imports it again and reports it
+                continue
+            # `from package import name` may name a submodule (`from scipy import optimize`).
+            for name in names:
+                try:
+                    importlib.import_module(f"{module}.{name}")
+                except BaseException:  # noqa: BLE001, S110  # usually not a submodule
+                    pass
+    # Children inherit unflushed output buffers; don't let them write the output again.
+    flush_stdio()
+
+
 def flush_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -198,8 +257,20 @@ def main() -> None:
             submission = compile(source, "submission.py", "exec")
         except BaseException as exc:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), ...
             submission = exc
+        else:
+            preimport([source])
     else:
         import pytest  # noqa: F401  # import once here so children don't have to
+
+        sources: list[str] = []
+        try:
+            with open(config["submission"], "r", encoding="utf-8") as f:
+                sources.append(f.read())
+            with open(UNIT_TESTS_PATH, "r", encoding="utf-8") as f:
+                sources.extend(script for script in json.load(f) if isinstance(script, str))
+        except Exception:  # noqa: BLE001, S110  # pre-importing is only an optimization
+            pass
+        preimport(sources)
 
     # Note: the selector's file descriptor is inherited by every child, which
     # is why the Go side adds 1 to each case's open-file limit.

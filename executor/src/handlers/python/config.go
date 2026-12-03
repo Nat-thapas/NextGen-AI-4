@@ -26,8 +26,9 @@ type ConfigPath struct {
 // packages (sets of up to ~10 cases): importing torchvision takes ~2.2 s of CPU
 // time on its own, more when many cases compete for the CPU. Heavier code has
 // to raise the limits. In a medium batch the set-level CPU limit only counts
-// the batch runner itself, not the cases; its wall limit (auto: 4 × CPU) is
-// what bounds the whole batch.
+// the batch runner itself (including the packages it pre-imports for the
+// cases: 5-7 s for all of them), not the cases; its wall limit (auto: 4 × CPU)
+// is what bounds the whole batch.
 
 type ConfigLimitModes struct {
 	Isolated ExecLimit // a single case (high isolation, or one case of a medium batch)
