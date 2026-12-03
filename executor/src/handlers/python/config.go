@@ -91,7 +91,7 @@ var Config = ConfigType{
 		UnitColorConfTest: env.GetEnvWithDefault("PYTHON_UNIT_COLOR_CONFTEST_SCRIPT", "./helpers/python/unit_color_conftest.py"),
 		MatplotlibCache:   env.GetEnvWithDefault("PYTHON_MATPLOTLIB_CACHE_DIR", ""),
 	},
-	Versions:       strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.12"), ","),
+	Versions:       strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.13"), ","),
 	BatchSize:      64,
 	MaxSets:        16,
 	MaxCasesPerSet: 1024,

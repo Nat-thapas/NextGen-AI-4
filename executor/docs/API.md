@@ -27,7 +27,7 @@
 
 ```jsonc
 {
-  "version": "3.12",                 // required; one of PYTHON_AVAILABLE_VERSIONS
+  "version": "3.13",                 // required; one of PYTHON_AVAILABLE_VERSIONS
   "submission": "print(input())",    // required; the Python source code
   "colored_diagnostics": false,      // optional; ANSI colours in tracebacks / pytest output
   "stdio_sets": [ /* StdioSet */ ],  // optional
@@ -311,7 +311,7 @@ Example, from the actual validator output:
 
 ```json
 {
-  "version": "3.12",
+  "version": "3.13",
   "submission": "import sys\nn = int(sys.stdin.readline())\nprint(sum(range(n + 1)))",
   "stdio_sets": [
     {
@@ -329,7 +329,7 @@ Example, from the actual validator output:
 
 ```json
 {
-  "version": "3.12",
+  "version": "3.13",
   "submission": "def add(a, b):\n    return a + b\n",
   "unit_sets": [
     {

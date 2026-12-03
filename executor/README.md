@@ -49,7 +49,7 @@ Example request (TCP mode, i.e. `SOCKET_PATH` empty):
 curl -s http://localhost:6173/python/execute \
   -H 'Content-Type: application/json' \
   -d '{
-        "version": "3.12",
+        "version": "3.13",
         "submission": "a, b = map(int, input().split())\nprint(a + b)",
         "stdio_sets": [{ "cases": [{ "input": "1 2\n" }, { "input": "40 2\n" }] }]
       }'
@@ -84,7 +84,7 @@ The service is Linux-only, because isolate is Linux-only.
 |---|---|
 | Go **1.26+** | Required by Fiber v3.7 (`go.mod` says `go 1.26.0`). |
 | **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
-| Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.12`). |
+| Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.13`). |
 | Extra Python packages | Optional; anything submissions should be able to import (the Docker image includes numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, torch and torchvision). Same visibility rules as the next row. |
 | `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
 
@@ -148,7 +148,7 @@ precedence. All values are read **once at startup**.
 | `ISOLATE_CLEANUP_TIMEOUT` | `5s` | Timeout for `isolate --cleanup`. |
 | `ISOLATE_BOX_WAIT_TIMEOUT` | `60s` | How long a set, batch or case may wait for a free box. If any part of a request waits longer, the whole request is aborted with `503`. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
-| `PYTHON_AVAILABLE_VERSIONS` | `3.12` | Comma-separated list of accepted `version` values (no spaces). |
+| `PYTHON_AVAILABLE_VERSIONS` | `3.13` | Comma-separated list of accepted `version` values (no spaces). |
 | `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit). |
 | `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |

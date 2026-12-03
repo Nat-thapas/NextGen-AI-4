@@ -72,7 +72,7 @@ func run(m *testing.M) int {
 		return df
 	}
 
-	pythonVersion = strings.Split(lookup("PYTHON_AVAILABLE_VERSIONS", "3.12"), ",")[0]
+	pythonVersion = strings.Split(lookup("PYTHON_AVAILABLE_VERSIONS", "3.13"), ",")[0]
 
 	if externalURL := os.Getenv("EXECUTOR_TEST_URL"); externalURL != "" {
 		defaultServer = &server{url: strings.TrimSuffix(externalURL, "/")}
