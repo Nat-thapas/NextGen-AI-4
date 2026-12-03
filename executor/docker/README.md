@@ -121,8 +121,9 @@ sudo cp docker/apparmor-profile /etc/apparmor.d/nextgen-executor
   without AppArmor confinement. The seccomp profile and capability limits still
   apply.
 
-The profile has been tested on a host with AppArmor enforcing. If isolate fails
-with a mount error after an isolate or Docker upgrade, check
+The profile has been tested on a host with AppArmor enforcing, including the
+read-only bind mounts of input files (the full integration suite passes). If
+isolate fails with a mount error after an isolate or Docker upgrade, check
 `sudo dmesg | grep -i apparmor` (or `journalctl -k`) for `DENIED` lines with
 `operation="mount"`. They name the exact flags and paths to add.
 
