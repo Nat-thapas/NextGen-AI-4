@@ -17,8 +17,10 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"golang.org/x/sync/errgroup"
 
+	"nextgen-ai-executor/executor/src/filecache"
 	"nextgen-ai-executor/executor/src/sandbox"
 	"nextgen-ai-executor/executor/src/utils/logger"
+	"nextgen-ai-executor/executor/src/utils/response"
 )
 
 // execution holds the state of a single /python/execute request.
@@ -66,12 +68,31 @@ func (h *Handler) execute(c fiber.Ctx) error {
 	h.inflight.Add(1)
 	defer h.inflight.Done()
 
+	// With StreamRequestBody, Body() applies the body limit itself and sets
+	// the status to 413 when the body is larger.
+	body := c.Body()
+	if c.Response().StatusCode() == fiber.StatusRequestEntityTooLarge {
+		return response.Error(c, fiber.StatusRequestEntityTooLarge,
+			fmt.Sprintf("the request body is larger than the maximum of %d bytes", c.App().Config().BodyLimit))
+	}
+
 	data := ExecData{}
-	if errs := ExecDataSchema.Parse(zjson.Decode(bytes.NewReader(c.Body())), &data); errs != nil {
+	if errs := ExecDataSchema.Parse(zjson.Decode(bytes.NewReader(body)), &data); errs != nil {
 		if errs[0].Code == "invalid_json" {
-			return errorResponse(c, fiber.StatusBadRequest, fmt.Sprintf("JSON parse error: %s", errs[0].Err.Error()))
+			return response.Error(c, fiber.StatusBadRequest, fmt.Sprintf("JSON parse error: %s", errs[0].Err.Error()))
 		}
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(zog.Issues.Treeify(errs))
+	}
+
+	// Pin the input files so they stay in the cache until the request is done.
+	if hashes := data.fileHashes(); len(hashes) > 0 {
+		release, missing := filecache.Acquire(hashes)
+		if len(missing) > 0 {
+			return response.Error(c, fiber.StatusConflict,
+				"some input files are not in the file cache; upload them with PUT /files/<sha256> and retry",
+				fiber.Map{"missing": missing})
+		}
+		defer release()
 	}
 
 	e := newExecution(data)
@@ -85,25 +106,17 @@ func (h *Handler) execute(c fiber.Ctx) error {
 		switch {
 		case errors.Is(err, sandbox.ErrNoBoxAvailable):
 			logger.Logger.Warn("handlers/python: no sandbox box available, rejecting request", "timeout", sandbox.Config.Timeout.BoxWait)
-			return errorResponse(c, fiber.StatusServiceUnavailable,
+			return response.Error(c, fiber.StatusServiceUnavailable,
 				fmt.Sprintf("no sandbox became available within %s; try again later", sandbox.Config.Timeout.BoxWait))
 		case h.baseCtx.Err() != nil:
-			return errorResponse(c, fiber.StatusServiceUnavailable, "the executor is shutting down")
+			return response.Error(c, fiber.StatusServiceUnavailable, "the executor is shutting down")
 		default:
 			logger.Logger.Error("handlers/python: execution failed", "error", err)
-			return errorResponse(c, fiber.StatusInternalServerError, "internal error")
+			return response.Error(c, fiber.StatusInternalServerError, "internal error")
 		}
 	}
 
 	return c.Status(fiber.StatusOK).JSON(e.result)
-}
-
-// errorResponse writes an error body with the same shape as validation errors.
-func errorResponse(c fiber.Ctx, status int, message string) error {
-	return c.Status(status).JSON(fiber.Map{
-		"errors":     []string{message},
-		"properties": fiber.Map{},
-	})
 }
 
 func newExecution(data ExecData) *execution {
@@ -142,7 +155,7 @@ func (e *execution) schedule(ctx context.Context, g *errgroup.Group) {
 			}
 		case "high":
 			for caseIdx := range set.Cases {
-				g.Go(func() error { return e.runStdioCase(ctx, setIdx, caseIdx, set.Cases[caseIdx]) })
+				g.Go(func() error { return e.runStdioCase(ctx, setIdx, caseIdx, set, set.Cases[caseIdx]) })
 			}
 		}
 	}
@@ -160,7 +173,7 @@ func (e *execution) schedule(ctx context.Context, g *errgroup.Group) {
 			}
 		case "high":
 			for caseIdx := range set.Cases {
-				g.Go(func() error { return e.runUnitCase(ctx, setIdx, caseIdx, set.Cases[caseIdx]) })
+				g.Go(func() error { return e.runUnitCase(ctx, setIdx, caseIdx, set, set.Cases[caseIdx]) })
 			}
 		}
 	}

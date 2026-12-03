@@ -2,9 +2,12 @@ package python
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Oudwins/zog"
+
+	"nextgen-ai-executor/executor/src/filecache"
 )
 
 // ---------------------------------------------------------------------------
@@ -26,21 +29,31 @@ type ExecLimit struct {
 	OutputSize int           `zog:"output_size" json:"output_size"` // bytes, per written file
 }
 
+// ExecFile is an input file from the file cache, placed in the case's working
+// directory as Path.
+type ExecFile struct {
+	Path   string `zog:"path"`
+	Sha256 string `zog:"sha256"`
+}
+
 type ExecStdioCase struct {
-	Input string    `zog:"input"`
-	Limit ExecLimit `zog:"limit"`
+	Input string     `zog:"input"`
+	Files []ExecFile `zog:"files"`
+	Limit ExecLimit  `zog:"limit"`
 }
 
 type ExecStdioSet struct {
 	// "medium": cases run in batches inside one sandbox; "high": one sandbox per case.
 	IsolationLevel string          `zog:"isolation_level"`
 	Limit          ExecLimit       `zog:"limit"`
+	Files          []ExecFile      `zog:"files"` // given to every case
 	Cases          []ExecStdioCase `zog:"cases"`
 }
 
 type ExecUnitCase struct {
-	Script string    `zog:"script"`
-	Limit  ExecLimit `zog:"limit"`
+	Script string     `zog:"script"`
+	Files  []ExecFile `zog:"files"`
+	Limit  ExecLimit  `zog:"limit"`
 }
 
 type ExecUnitSet struct {
@@ -48,6 +61,7 @@ type ExecUnitSet struct {
 	// sandbox; "high": one sandbox per case.
 	IsolationLevel string         `zog:"isolation_level"`
 	Limit          ExecLimit      `zog:"limit"`
+	Files          []ExecFile     `zog:"files"` // given to every case
 	Cases          []ExecUnitCase `zog:"cases"`
 }
 
@@ -91,6 +105,7 @@ type ExecResult struct {
 
 type batchCase struct {
 	Input    string    `json:"input,omitempty"` // stdio mode
+	Cwd      string    `json:"cwd,omitempty"`   // stdio mode: working directory
 	Name     string    `json:"name,omitempty"`  // unit mode
 	Output   string    `json:"output"`
 	Metadata string    `json:"metadata"`
@@ -154,6 +169,56 @@ func limitSchema(what string, df ExecLimit, mx ExecLimit) *zog.StructSchema {
 	})
 }
 
+// reservedFileNames can't be used as input file names: in high isolation,
+// input files sit in /box next to these (names starting with "__" are
+// reserved too).
+var reservedFileNames = []string{
+	"submission.py", "submission_test.py", "conftest.py", "tests.json",
+	"runner.py", "config.json", "report.json", ".config",
+}
+
+func validFileName(name string) bool {
+	return name != "" && name != "." && name != ".." &&
+		len(name) <= 255 &&
+		!strings.ContainsAny(name, "/\\\x00") &&
+		!strings.HasPrefix(name, "__") &&
+		!slices.Contains(reservedFileNames, name)
+}
+
+// filesSchema validates a list of input files: valid, unique names and
+// SHA-256 hashes.
+func filesSchema() *zog.SliceSchema {
+	return zog.Slice(zog.Struct(zog.Shape{
+		"path": zog.String().
+			Required(zog.Message("file path is required")).
+			TestFunc(func(v *string, _ zog.Ctx) bool { return validFileName(*v) },
+				zog.Message("file path must be a plain file name (no directories), not \"..\", not starting with \"__\" and not one of "+strings.Join(reservedFileNames, ", "))),
+		"sha256": zog.String().
+			Required(zog.Message("file sha256 is required")).
+			TestFunc(func(v *string, _ zog.Ctx) bool { return filecache.ValidHash(*v) },
+				zog.Message("file sha256 must be a SHA-256 hash in lower-case hex")),
+	})).Max(
+		Config.MaxFilesPerList,
+		zog.Message(fmt.Sprintf("a set or case can have at most %d files", Config.MaxFilesPerList)),
+	).TestFunc(
+		func(val any, _ zog.Ctx) bool {
+			files, ok := val.(*[]ExecFile)
+			if !ok {
+				return true
+			}
+			seen := make(map[string]bool, len(*files))
+			for _, f := range *files {
+				if seen[f.Path] {
+					return false
+				}
+				seen[f.Path] = true
+			}
+			return true
+		},
+		zog.Message("file paths must be unique"),
+	)
+}
+
 func casesSchema(caseSchema *zog.StructSchema) *zog.SliceSchema {
 	return zog.Slice(caseSchema).Max(
 		Config.MaxCasesPerSet,
@@ -164,8 +229,10 @@ func casesSchema(caseSchema *zog.StructSchema) *zog.SliceSchema {
 var execStdioSetSchema = zog.Struct(zog.Shape{
 	"isolationLevel": zog.String().Default("medium").OneOf([]string{"medium", "high"}, zog.Message("invalid isolation level")),
 	"limit":          limitSchema("stdio set", Config.Limit.Stdio.Default.Batch, Config.Limit.Stdio.Max.Batch),
+	"files":          filesSchema(),
 	"cases": casesSchema(zog.Struct(zog.Shape{
 		"input": zog.String().Default(""),
+		"files": filesSchema(),
 		"limit": limitSchema("stdio case", Config.Limit.Stdio.Default.Isolated, Config.Limit.Stdio.Max.Isolated),
 	})),
 })
@@ -173,7 +240,9 @@ var execStdioSetSchema = zog.Struct(zog.Shape{
 var execUnitSetSchema = zog.Struct(zog.Shape{
 	"isolationLevel": zog.String().Default("low").OneOf([]string{"low", "medium", "high"}, zog.Message("invalid isolation level")),
 	"limit":          limitSchema("unit set", Config.Limit.Unit.Default.Batch, Config.Limit.Unit.Max.Batch),
+	"files":          filesSchema(),
 	"cases": casesSchema(zog.Struct(zog.Shape{
+		"files": filesSchema(),
 		"script": zog.String().
 			Required(zog.Message("test script is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return strings.TrimSpace(*v) != "" }, zog.Message("test script must not be empty")),

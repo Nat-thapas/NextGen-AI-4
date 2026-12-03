@@ -11,6 +11,8 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"nextgen-ai-executor/executor/src/filecache"
+	"nextgen-ai-executor/executor/src/handlers/files"
 	"nextgen-ai-executor/executor/src/handlers/python"
 	"nextgen-ai-executor/executor/src/sandbox"
 	"nextgen-ai-executor/executor/src/utils/env"
@@ -20,6 +22,9 @@ import (
 func main() {
 	if err := sandbox.Init(); err != nil {
 		log.Fatalf("failed to initialize sandbox: %v\n", err)
+	}
+	if err := filecache.Init(); err != nil {
+		log.Fatalf("failed to initialize file cache: %v\n", err)
 	}
 
 	// signalCtx is cancelled on SIGINT/SIGTERM and starts a graceful shutdown:
@@ -33,7 +38,12 @@ func main() {
 
 	shutdownTimeout := env.GetDurationEnvWithDefault("SHUTDOWN_TIMEOUT", 30*time.Second)
 
-	app := fiber.New()
+	app := fiber.New(fiber.Config{
+		// Applies to /python/execute. File uploads are streamed to disk and
+		// limited by FILE_MAX_SIZE instead (see handlers/files).
+		BodyLimit:         int(env.GetSizeEnvWithDefault("MAX_REQUEST_BODY_SIZE", fiber.DefaultBodyLimit)),
+		StreamRequestBody: true,
+	})
 
 	app.Get("/health", func(c fiber.Ctx) error {
 		return c.JSON(fiber.Map{"status": "ok"})
@@ -41,6 +51,7 @@ func main() {
 
 	pythonHandler := python.NewHandler(baseCtx)
 	pythonHandler.Register(app)
+	files.Register(app)
 
 	listenConfig := fiber.ListenConfig{
 		GracefulContext: signalCtx,

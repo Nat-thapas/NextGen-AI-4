@@ -18,13 +18,22 @@ import (
 // Unit sets put three things in the sandbox:
 //
 //   - submission.py: the submission, imported by the tests as `submission`;
-//   - tests.json: a JSON list of the test scripts;
+//   - tests.json: a JSON list of the tests (unitTest);
 //   - submission_test.py: helpers/python/unit_test_module.py, which turns
-//     script i into the pytest test function test_i.
+//     test i into the pytest test function test_i.
 
-// unitTestFiles returns the files needed to run the given test scripts.
-func (e *execution) unitTestFiles(scripts []string) (map[string]sandbox.ExecFileContent, map[string]sandbox.ExecFilePath, error) {
-	testsJSON, err := json.Marshal(scripts)
+// unitTest is one entry of tests.json.
+type unitTest struct {
+	Script string `json:"script"`
+	// Cwd is the test's working directory, relative to the box ("" = the box
+	// itself). The test changes into it before importing the submission, and
+	// back afterwards.
+	Cwd string `json:"cwd,omitempty"`
+}
+
+// unitTestFiles returns the files needed to run the given tests.
+func (e *execution) unitTestFiles(tests []unitTest) (map[string]sandbox.ExecFileContent, map[string]sandbox.ExecFilePath, error) {
+	testsJSON, err := json.Marshal(tests)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -50,11 +59,13 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 		}
 	}
 
-	scripts := make([]string, len(set.Cases))
+	tests := make([]unitTest, len(set.Cases))
+	inputs := newBoxFiles()
 	for i, c := range set.Cases {
-		scripts[i] = c.Script
+		tests[i] = unitTest{Script: c.Script, Cwd: caseDir(i)}
+		inputs.add(caseDir(i), mergeFiles(set.Files, c.Files))
 	}
-	files, paths, err := e.unitTestFiles(scripts)
+	files, paths, err := e.unitTestFiles(tests)
 	if err != nil {
 		logger.Logger.Error("handlers/python/unit: failed to serialize test scripts", "isolationLevel", "low", "error", err)
 		setAll(ExecResultTest{Status: StatusIE})
@@ -71,6 +82,18 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 		}
 	}()
 
+	options := sandbox.ExecOptions{
+		StdioMode:         "file", // captured so the output limit can be detected
+		Env:               e.env,
+		InputFileContents: files,
+		InputFilePaths:    paths,
+		OutputFilePaths: map[string]sandbox.ExecFilePath{
+			"report.json": {Path: reportPath, Perm: 0640},
+		},
+		Limit: toSandboxLimit(set.Limit),
+	}
+	inputs.apply(&options)
+
 	res, err := sandbox.Execute(ctx,
 		[]string{
 			e.pythonPath, "-IBu", "-m", "pytest",
@@ -79,16 +102,7 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 			"--json-report-omit", "collectors", "log", "traceback", "streams", "warnings", "keywords",
 			"submission_test.py",
 		},
-		sandbox.ExecOptions{
-			StdioMode:         "file", // captured so the output limit can be detected
-			Env:               e.env,
-			InputFileContents: files,
-			InputFilePaths:    paths,
-			OutputFilePaths: map[string]sandbox.ExecFilePath{
-				"report.json": {Path: reportPath, Perm: 0640},
-			},
-			Limit: toSandboxLimit(set.Limit),
-		},
+		options,
 	)
 	if err != nil {
 		if isFatal(ctx, err) {
@@ -165,14 +179,16 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 // runUnitBatch runs cases [start, end) of a unit set in one sandbox, one
 // pytest process per case (medium isolation).
 func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSet, start int, end int) error {
-	scripts := make([]string, 0, end-start)
+	tests := make([]unitTest, 0, end-start)
 	cases := make([]batchCase, 0, end-start)
+	inputs := newBoxFiles()
 	for i, c := range set.Cases[start:end] {
-		scripts = append(scripts, c.Script)
+		tests = append(tests, unitTest{Script: c.Script, Cwd: caseDir(i)})
+		inputs.add(caseDir(i), mergeFiles(set.Files, c.Files))
 		cases = append(cases, batchCase{Name: testName(i), Limit: c.Limit})
 	}
 
-	files, paths, err := e.unitTestFiles(scripts)
+	files, paths, err := e.unitTestFiles(tests)
 	if err != nil {
 		logger.Logger.Error("handlers/python/unit: failed to serialize test scripts", "isolationLevel", "medium", "error", err)
 		for i := start; i < end; i++ {
@@ -181,7 +197,7 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 		return nil
 	}
 
-	outcomes, err := e.runBatch(ctx, "unit", set.Limit, cases, files, paths)
+	outcomes, err := e.runBatch(ctx, "unit", set.Limit, cases, files, paths, inputs)
 	if err != nil {
 		return err
 	}
@@ -201,25 +217,30 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 }
 
 // runUnitCase runs one unit test in its own sandbox (high isolation).
-func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, c ExecUnitCase) error {
+func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, set ExecUnitSet, c ExecUnitCase) error {
 	limit := withAutoWall(c.Limit)
 
-	files, paths, err := e.unitTestFiles([]string{c.Script})
+	files, paths, err := e.unitTestFiles([]unitTest{{Script: c.Script}})
 	if err != nil {
 		logger.Logger.Error("handlers/python/unit: failed to serialize test script", "isolationLevel", "high", "error", err)
 		e.result.UnitSets[setIdx][caseIdx] = ExecResultTest{Status: StatusIE}
 		return nil
 	}
 
+	options := sandbox.ExecOptions{
+		StdioMode:         "file",
+		Env:               e.env,
+		InputFileContents: files,
+		InputFilePaths:    paths,
+		Limit:             toSandboxLimit(limit),
+	}
+	inputs := newBoxFiles()
+	inputs.add("", mergeFiles(set.Files, c.Files))
+	inputs.apply(&options)
+
 	res, err := sandbox.Execute(ctx,
 		[]string{e.pythonPath, "-IBu", "-m", "pytest", "-p", "no:cacheprovider", "submission_test.py"},
-		sandbox.ExecOptions{
-			StdioMode:         "file",
-			Env:               e.env,
-			InputFileContents: files,
-			InputFilePaths:    paths,
-			Limit:             toSandboxLimit(limit),
-		},
+		options,
 	)
 	if err != nil {
 		if isFatal(ctx, err) {

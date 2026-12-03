@@ -29,8 +29,9 @@ curl http://127.0.0.1:6173/health
 EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 ```
 
-For production, copy the security settings and the [tmpfs mounts](#tmpfs-mounts)
-below into your own compose file.
+For production, copy the security settings, the [tmpfs mounts](#tmpfs-mounts)
+and the [file cache volume](#file-cache-volume) below into your own compose
+file.
 
 ---
 
@@ -147,7 +148,7 @@ tmpfs:
 
 | Mount | Holds | Notes |
 |---|---|---|
-| `/var/lib/isolate` | isolate's box root: input files, and everything a submission writes to `/box` or `/tmp` inside the sandbox | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
+| `/var/lib/isolate` | isolate's box root: the submission, helper scripts and copies of the [input files](../README.md#input-files), plus everything a submission writes to `/box` or `/tmp` inside the sandbox | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
 | `/tmp` | `TEMP_PATH` (`/tmp/nextgen-ai-executor`): isolate metadata files, pytest JSON reports, batch scratch files | Small files that are deleted after each request. |
 | `/run` | isolate's lock files (`/run/isolate/locks`) | They also disappear on container restart, so a crash can't leave stale locks behind. |
 
@@ -170,8 +171,12 @@ address-space limit and doesn't cover files, and `output_size` limits each file
 but not the total. So a submission can fill the box root with many files, up to
 the tmpfs `size`. Keep the `size` caps:
 
-- The box root needs room for all `CONCURRENT_EXEC_LIMIT` boxes at once. The
-  default of 4 GiB is generous for typical submissions. Change it with
+- The box root needs room for all `CONCURRENT_EXEC_LIMIT` boxes at once,
+  **including their input files**: each sandbox gets a copy of the files its
+  cases use (once per sandbox; cases of a `medium` batch share copies of the
+  same file). With large input files and `high` isolation, every running case
+  holds its own copy, e.g. 16 boxes × 200 MiB of files = 3.2 GiB. The
+  default of 4 GiB is generous for typical submissions without large files. Change it with
   `EXECUTOR_BOX_TMPFS_SIZE` and `EXECUTOR_TMP_TMPFS_SIZE` (e.g. `EXECUTOR_BOX_TMPFS_SIZE=512M`).
 - tmpfs only uses memory for files that exist. The box is deleted after each
   run, so the space is freed straight away.
@@ -181,6 +186,41 @@ the tmpfs `size`. Keep the `size` caps:
   default behaves the same way, only with a larger limit.
 - If you set a container memory limit (`mem_limit`), allow for the tmpfs
   usage on top of what the sandboxed processes use.
+
+---
+
+## File cache volume
+
+Uploaded [input files](../README.md#input-files) are kept in `FILE_CACHE_PATH`
+(default `/var/cache/nextgen-ai-executor/files`). The compose file mounts a
+named volume there, so the cache survives container restarts and image
+rebuilds:
+
+```yaml
+services:
+  executor:
+    environment:
+      FILE_CACHE_MAX_SIZE: ${EXECUTOR_FILE_CACHE_MAX_SIZE:-10G}
+    volumes:
+      - executor-files:/var/cache/nextgen-ai-executor
+
+volumes:
+  executor-files:
+```
+
+- The volume is **disk**, not tmpfs. Files are only read from it, to copy
+  them into sandboxes, so it doesn't need to be fast.
+- `FILE_CACHE_MAX_SIZE` (default 10 GiB) caps its size. The least recently
+  used files are deleted when an upload doesn't fit. Make sure the volume's
+  filesystem has that much free space, plus room for uploads in progress
+  (they are written to `.tmp` in the volume before being checked).
+- Without the volume, the cache lives in the container's writable layer and is
+  lost when the container is recreated. That's harmless (the backend
+  re-uploads files on `409`), only slower.
+- Don't share one volume between several executor containers. Each one tracks
+  the cache's size and evicts files on its own.
+- To empty the cache: `docker compose down` then `docker volume rm <project>_executor-files`
+  (the name is listed by `docker volume ls`).
 
 ---
 
@@ -195,6 +235,7 @@ The image sets these defaults (see the main README for all variables):
 | `ISOLATE_BOXES_ROOT` | `/var/lib/isolate` |
 | `PYTHON_AVAILABLE_VERSIONS` | `3.13` |
 | `PYTHON_MATPLOTLIB_CACHE_DIR` | `/opt/executor/matplotlib-cache` |
+| `FILE_CACHE_PATH` | `/var/cache/nextgen-ai-executor/files` (built-in default) |
 
 To serve over a Unix socket instead of TCP, mount a shared directory and set
 `SOCKET_PATH`:

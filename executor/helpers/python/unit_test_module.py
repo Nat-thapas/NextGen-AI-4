@@ -1,12 +1,19 @@
 """Test module for unit sets.
 
 This file runs *inside* the isolate sandbox, copied in as
-``submission_test.py``. It reads the test scripts from ``tests.json`` (a JSON
-list of strings) and defines one pytest test function per script:
-``test_0``, ``test_1``, ...
+``submission_test.py``. It reads the tests from ``tests.json`` (a JSON list of
+``{"script": ..., "cwd": ...}``) and defines one pytest test function per
+script: ``test_0``, ``test_1``, ...
 
 Each script becomes the body of its test function. The submission is available
 as the module ``submission``, imported when the test runs.
+
+If a test has a ``cwd`` (its own directory with its input files, in medium and
+low isolation), the test changes into it before importing the submission and
+running the script, so relative paths in both resolve against it. It changes
+back afterwards, so that pytest's report (built after the test) shows paths
+relative to the box as usual. In low isolation the submission is imported
+only once, by the first test, so module-level code sees that test's directory.
 
 Scripts are parsed with ``ast`` rather than pasted into a source file with
 extra indentation. This means that:
@@ -23,6 +30,7 @@ statements show the usual introspection (e.g. ``assert 3 == 4``).
 import ast
 import json
 import linecache
+import os
 import typing
 
 try:
@@ -69,7 +77,7 @@ def _compile_body(index: int, source: str) -> typing.Callable[[dict], None]:
     return run
 
 
-def _define_test(index: int, source: str) -> typing.Callable[[], None]:
+def _define_test(index: int, source: str, cwd: str | None) -> typing.Callable[[], None]:
     try:
         body = _compile_body(index, source)
     except Exception as exc:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), RecursionError, ...
@@ -85,9 +93,15 @@ def _define_test(index: int, source: str) -> typing.Callable[[], None]:
 
         def test() -> None:
             __tracebackhide__ = True
-            import submission  # ty: ignore[import-not-found]  # exists only inside the sandbox
+            previous_cwd = os.getcwd()
+            if cwd is not None:
+                os.chdir(cwd)
+            try:
+                import submission  # ty: ignore[import-not-found]  # exists only inside the sandbox
 
-            body({"__name__": f"test_{index}", "submission": submission})
+                body({"__name__": f"test_{index}", "submission": submission})
+            finally:
+                os.chdir(previous_cwd)
 
     test.__name__ = test.__qualname__ = f"test_{index}"
     return test
@@ -95,9 +109,11 @@ def _define_test(index: int, source: str) -> typing.Callable[[], None]:
 
 def _load() -> None:
     with open(TESTS_PATH, "r", encoding="utf-8") as f:
-        scripts: list[str] = json.load(f)
-    for index, source in enumerate(scripts):
-        globals()[f"test_{index}"] = _define_test(index, source)
+        tests: list[dict[str, str]] = json.load(f)
+    for index, test in enumerate(tests):
+        # Resolve now: relative to the box, which is the working directory here.
+        cwd = os.path.abspath(test["cwd"]) if test.get("cwd") else None
+        globals()[f"test_{index}"] = _define_test(index, test["script"], cwd)
 
 
 _load()

@@ -140,13 +140,18 @@ func startServer(overrides map[string]string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
+	fileCachePath, err := os.MkdirTemp("", "executor-it-files-")
+	if err != nil {
+		return nil, err
+	}
 
 	env := map[string]string{
-		"SOCKET_PATH": "",
-		"HOST":        "127.0.0.1",
-		"PORT":        fmt.Sprint(port),
-		"TEMP_PATH":   tempPath,
-		"LOG_LEVEL":   "INFO",
+		"SOCKET_PATH":     "",
+		"HOST":            "127.0.0.1",
+		"PORT":            fmt.Sprint(port),
+		"TEMP_PATH":       tempPath,
+		"FILE_CACHE_PATH": fileCachePath,
+		"LOG_LEVEL":       "INFO",
 	}
 	for k, v := range overrides {
 		env[k] = v

@@ -14,6 +14,11 @@ It supports two kinds of tests:
 - **Unit tests**: run small pytest snippets against the submission, which is
   imported as a module. Pass/fail is reported for each test.
 
+Test sets and cases can come with **input files** (datasets, images, ...). The
+files are uploaded once to the executor's file cache and then referenced by
+their SHA-256 hash, so they aren't sent again with every submission (see
+[Input files](#input-files)).
+
 Each test set picks an **isolation level**, which trades speed for isolation
 (see [Isolation levels](#isolation-levels)).
 
@@ -27,6 +32,7 @@ Each test set picks an **isolation level**, which trades speed for isolation
 - [Requirements](#requirements)
 - [Configuration](#configuration)
 - [Isolation levels](#isolation-levels)
+- [Input files](#input-files)
 - [Project layout](#project-layout)
 - [Operational notes](#operational-notes)
 
@@ -136,6 +142,7 @@ precedence. All values are read **once at startup**.
 | `SOCKET_PATH` | *(empty)* | If set, listen on this Unix socket and ignore `HOST`/`PORT`. The socket is created with mode `0777`. |
 | `HOST` | *(empty → all interfaces)* | TCP bind host, used only when `SOCKET_PATH` is empty. |
 | `PORT` | `6173` | TCP port. |
+| `MAX_REQUEST_BODY_SIZE` | `4M` | Maximum body size of `POST /python/execute`; larger bodies get `413`. File uploads aren't affected (see `FILE_MAX_SIZE`). |
 | `SHUTDOWN_TIMEOUT` | `30s` | On SIGINT/SIGTERM, how long to wait for in-flight requests before aborting them (they get `503`). Give your container runtime a longer stop grace period than this (e.g. compose `stop_grace_period`). |
 | `LOG_LEVEL` | `WARN` | `DEBUG`, `INFO`, `WARN`/`WARNING` or `ERROR`. Any other value aborts startup. Logs go to stdout in slog text format. |
 | `CONCURRENT_EXEC_LIMIT` | `16` | Number of isolate boxes, i.e. the maximum number of sandboxes running at once. Box IDs `0 … N-1` are used. |
@@ -148,6 +155,9 @@ precedence. All values are read **once at startup**.
 | `ISOLATE_EXEC_TIMEOUT` | `5s` | Extra time allowed on top of the sandbox wall-clock limit before isolate itself is killed. |
 | `ISOLATE_CLEANUP_TIMEOUT` | `5s` | Timeout for `isolate --cleanup`. |
 | `ISOLATE_BOX_WAIT_TIMEOUT` | `60s` | How long a set, batch or case may wait for a free box. If any part of a request waits longer, the whole request is aborted with `503`. |
+| `FILE_CACHE_PATH` | `/var/cache/nextgen-ai-executor/files` | Directory of the [input file cache](#input-files). Unlike `TEMP_PATH`, it is kept across restarts (only its `.tmp` subdirectory, holding interrupted uploads, is cleared). Must not be shared with another executor. |
+| `FILE_CACHE_MAX_SIZE` | `10G` | Total size of the cached files. When an upload doesn't fit, the least recently used files that no running request uses are deleted. |
+| `FILE_MAX_SIZE` | `1G` | Maximum size of one uploaded file. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
 | `PYTHON_AVAILABLE_VERSIONS` | `3.13` | Comma-separated list of accepted `version` values (no spaces). |
 | `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit). |
@@ -155,8 +165,10 @@ precedence. All values are read **once at startup**.
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
 | `PYTHON_MATPLOTLIB_CACHE_DIR` | *(empty)* | Directory with a pre-built matplotlib font cache, copied into every sandbox. Without it, matplotlib rebuilds its cache on every run: that is slow, and it starts a thread, which fails under the default 1-process limit. Build it with `MPLCONFIGDIR=<dir> python3 -c "import matplotlib.pyplot"`, and rebuild it when matplotlib is upgraded. The Docker image does this at build time. |
 
-Durations use Go syntax (`500ms`, `5s`, `1m`). Malformed numbers or durations
-abort startup.
+Durations use Go syntax (`500ms`, `5s`, `1m`). Sizes are a number of bytes,
+optionally with a binary unit: `K`, `M`, `G` or `T` (`KiB`, `MB` and so on are
+accepted too; all are powers of 1024), e.g. `512M`. Malformed numbers,
+durations or sizes abort startup.
 
 ### Sandbox environment
 
@@ -188,6 +200,53 @@ environment variables. See [docs/API.md § Limits](docs/API.md#limits).
 All sets and batches in a request run concurrently. They queue for the shared
 pool of `CONCURRENT_EXEC_LIMIT` boxes.
 
+In `medium` and `low`, every case has its own working directory inside the
+shared sandbox (`/box/cases/<i>`), holding its input files. In `high`, the
+working directory is `/box` itself.
+
+---
+
+## Input files
+
+Sets and cases can list input files, which are placed in each case's working
+directory. Programs open them with **relative paths** (`open("data.csv")`).
+Absolute paths differ between isolation levels.
+
+Files are stored in a content-addressed cache on the executor and referenced by
+SHA-256, so each file crosses the network only once:
+
+1. The backend sends `POST /python/execute` with `files: [{"path": "data.csv", "sha256": "..."}]`
+   on a set (for every case) and/or on cases.
+2. If a file isn't cached, the executor answers `409` with the `missing` hashes
+   and runs nothing.
+3. The backend uploads each missing file with `PUT /files/<sha256>` (raw
+   bytes) and retries.
+
+The backend can store each file's hash when the file is created, and doesn't
+have to track what the executor has cached. Files that were evicted, or lost
+when the executor was redeployed without its cache volume, are simply
+uploaded again on the next `409`. See [docs/API.md § Input files](docs/API.md#input-files).
+
+Things to keep in mind:
+
+- **Memory and disk.** Input files are **copied** into each sandbox's box
+  root. With the Docker setup that is a tmpfs, so they use RAM while a case
+  runs. Within one sandbox, a file shared by several cases (a set-level file
+  in a `medium` batch) is copied once and hard-linked for the other cases. In
+  `high`, every case's sandbox gets its own copy. Leave enough room in the box
+  root for `CONCURRENT_EXEC_LIMIT` sandboxes with their files.
+- **Read-only.** Input files have mode `0444`, so writing to them fails with
+  `PermissionError`. The working directory is writable, so programs can still
+  create files there. In a `medium` batch, the cases' copies of a shared file
+  are hard links. A program that deliberately `chmod`s its copy and changes
+  it (possible when isolate runs in user-namespace mode as a non-root user,
+  where box files belong to the sandbox user) changes it for the other cases
+  of that batch too. Use `high` where that matters.
+- **Unit tests.** Each test changes into its directory before importing the
+  submission and running its script, and changes back afterwards. In `low`,
+  the submission is imported only once, by the first test, so module-level
+  code that reads files sees the first test's files.
+
 ---
 
 ## Project layout
@@ -196,12 +255,18 @@ pool of `CONCURRENT_EXEC_LIMIT` boxes.
 .
 ├── src/
 │   ├── main.go                  # Entry point: Fiber app, listener, /health, graceful shutdown
+│   ├── filecache/
+│   │   ├── filecache.go         # Content-addressed input file cache: store, pin, LRU eviction
+│   │   └── config.go            # Cache path and size limits
+│   ├── handlers/files/
+│   │   └── handler.go           # PUT/HEAD /files/:sha256
 │   ├── handlers/python/
 │   │   ├── handler.go           # Handler type, route registration (POST /python/execute)
 │   │   ├── execute.go           # Request parsing and scheduling, error responses
 │   │   ├── stdio.go             # Stdio sets (medium / high)
 │   │   ├── unit.go              # Unit sets (low / medium / high)
 │   │   ├── batch.go             # Shared medium-isolation batch execution
+│   │   ├── files.go             # Placing input files in the sandbox (per-case directories, hard links)
 │   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
 │   │   ├── schema.go            # Request/response types + zog validation schemas
 │   │   └── config.go            # Interpreter paths, versions, request caps, limit defaults & maxima
@@ -212,13 +277,15 @@ pool of `CONCURRENT_EXEC_LIMIT` boxes.
 │   └── utils/
 │       ├── env/                 # .env loading + typed env getters
 │       ├── file/                # File copy helper
-│       └── logger/              # slog logger
+│       ├── logger/              # slog logger
+│       └── response/            # Error response helper
 ├── helpers/python/
 │   ├── batch_runner.py          # Medium-isolation runner (runs inside the sandbox)
 │   ├── unit_test_module.py      # Builds pytest tests from unit-test scripts (runs inside the sandbox)
 │   └── unit_color_conftest.py   # Colours low-isolation failure reports
 ├── tests/
-│   └── integration_test.go      # Black-box tests against real isolate
+│   ├── integration_test.go      # Black-box tests against real isolate
+│   └── files_test.go            # Input file and file cache tests
 ├── docker/
 │   ├── README.md                # Container security settings explained
 │   ├── requirements.txt         # Python packages installed in the image
@@ -239,7 +306,7 @@ go test ./tests/ -v
 ```
 
 The integration tests build the binary, start it on a random port with a
-temporary `TEMP_PATH`, and send real requests. They read `ISOLATE_PATH` and
+temporary `TEMP_PATH` and `FILE_CACHE_PATH`, and send real requests. They read `ISOLATE_PATH` and
 `PYTHON_AVAILABLE_VERSIONS` from the environment or the repo's `.env`, and skip
 everything if isolate isn't runnable. They skip the low-isolation unit tests if
 `pytest-json-report` isn't importable inside the sandbox. They use box IDs
@@ -256,8 +323,8 @@ tests at it:
 EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 ```
 
-The two tests that need their own server (box-wait timeout, graceful shutdown)
-are skipped in that mode.
+The tests that need their own server (box-wait timeout, graceful shutdown,
+body and cache size limits, cache persistence) are skipped in that mode.
 
 ---
 
@@ -267,8 +334,15 @@ are skipped in that mode.
 - **No authentication.** Anyone who can reach the socket or port can run code
   in the sandbox. Use the Unix socket, or a private network, and control access
   to the socket's directory, since the socket file itself is world-writable.
-- **Request size.** At most 16 sets (stdio and unit combined) and 1024 cases
-  per set. Fiber's default 4 MiB body limit also applies.
+- **Request size.** At most 16 sets (stdio and unit combined), 1024 cases
+  per set and 64 input files per set or case. The body of `/python/execute`
+  is limited by `MAX_REQUEST_BODY_SIZE` (default 4 MiB); uploads by
+  `FILE_MAX_SIZE`. Uploads are streamed to disk, not held in memory.
+- **File cache.** It lives in `FILE_CACHE_PATH`, keeps at most
+  `FILE_CACHE_MAX_SIZE` bytes, and survives restarts. Files used by a running
+  request are never evicted. If the cache is full of such files, uploads get
+  `507`. Since anyone who can reach the executor can upload, the size cap is
+  also what bounds its disk use.
 - **Queueing.** Work waits up to `ISOLATE_BOX_WAIT_TIMEOUT` for a free box.
   After that the request is aborted with `503`, and its running sandboxes are
   stopped. Fiber can't detect client disconnects, so a client that gives up

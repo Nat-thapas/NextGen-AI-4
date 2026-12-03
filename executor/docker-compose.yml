@@ -19,6 +19,14 @@ services:
     environment:
       LOG_LEVEL: INFO
       SHUTDOWN_TIMEOUT: 30s
+      FILE_CACHE_MAX_SIZE: ${EXECUTOR_FILE_CACHE_MAX_SIZE:-10G}
+
+    # The input file cache (FILE_CACHE_PATH, default
+    # /var/cache/nextgen-ai-executor/files). A named volume, so uploaded files
+    # survive container restarts and rebuilds and don't have to be sent again.
+    # Its size is capped by FILE_CACHE_MAX_SIZE, not by the volume.
+    volumes:
+      - executor-files:/var/cache/nextgen-ai-executor
 
     # isolate needs these capabilities to build sandboxes (namespaces, mounts,
     # chroot, switching to the sandbox user, killing sandboxed processes).
@@ -42,8 +50,8 @@ services:
 
     # Keep the directories written on every execution in RAM instead of the
     # container's overlay filesystem:
-    # - /var/lib/isolate: isolate's box root (box files, the sandbox's /box and
-    #   /tmp). isolate refuses a box root writable by non-root users, so the
+    # - /var/lib/isolate: isolate's box root (box files including copies of
+    #   the input files, the sandbox's /box and /tmp). isolate refuses a box root writable by non-root users, so the
     #   mode must be 755 (Docker's default is 1777). It needs "exec" because
     #   Docker's tmpfs default is noexec.
     # - /tmp: TEMP_PATH (isolate metadata, pytest reports, batch scratch files).
@@ -66,3 +74,6 @@ services:
       timeout: 5s
       start_period: 5s
       retries: 3
+
+volumes:
+  executor-files:

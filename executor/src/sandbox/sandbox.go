@@ -43,13 +43,21 @@ type ExecFileContent struct {
 }
 
 type ExecOptions struct {
-	StdioMode         string // none, pipe, file
-	Stdin             []byte
-	Env               map[string]string
+	StdioMode string // none, pipe, file
+	Stdin     []byte
+	Env       map[string]string
+	// Dirs are directories to create in the box (relative paths) before any
+	// file is copied in. They are world-writable, so the sandboxed program
+	// can create files in them.
+	Dirs              []string
 	InputFilePaths    map[string]ExecFilePath    // Copy from value to key
 	InputFileContents map[string]ExecFileContent // Write from value to key
-	OutputFilePaths   map[string]ExecFilePath    // Copy from key to value
-	Limit             ExecLimit
+	// InputFileLinks are hard links to create after the input files: from
+	// value (an input file) to key, both relative to the box. Only link files
+	// the program can't write to, or a change through one name shows in all.
+	InputFileLinks  map[string]string
+	OutputFilePaths map[string]ExecFilePath // Copy from key to value
+	Limit           ExecLimit
 }
 
 type ExecResult struct {
@@ -151,6 +159,19 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	isolateArgs := make([]string, 0, 32)
 	isolateArgs = append(isolateArgs, "--run", "-b", boxId, "-M", metadataPath)
 
+	for _, dir := range options.Dirs {
+		dirPath := filepath.Join(boxRoot, dir)
+		// Chmod as well, because MkdirAll's mode is reduced by the umask.
+		if err := os.MkdirAll(dirPath, 0777); err != nil {
+			logger.Logger.Error("sandbox: failed to create directory", "boxId", boxId, "error", err, "path", dirPath)
+			return ExecResult{}, fmt.Errorf("failed to create directory %s: %w", dirPath, err)
+		}
+		if err := os.Chmod(dirPath, 0777); err != nil {
+			logger.Logger.Error("sandbox: failed to chmod directory", "boxId", boxId, "error", err, "path", dirPath)
+			return ExecResult{}, fmt.Errorf("failed to chmod directory %s: %w", dirPath, err)
+		}
+	}
+
 	setupEG := errgroup.Group{}
 
 	if options.StdioMode == "file" && len(options.Stdin) > 0 {
@@ -193,6 +214,15 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	if err := setupEG.Wait(); err != nil {
 		logger.Logger.Error("sandbox: failed to setup sandbox", "boxId", boxId, "error", err)
 		return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err)
+	}
+
+	for name, target := range options.InputFileLinks {
+		linkPath := filepath.Join(boxRoot, name)
+		targetPath := filepath.Join(boxRoot, target)
+		if err := os.Link(targetPath, linkPath); err != nil {
+			logger.Logger.Error("sandbox: failed to link input file", "boxId", boxId, "error", err, "targetPath", targetPath, "linkPath", linkPath)
+			return ExecResult{}, fmt.Errorf("failed to setup sandbox: failed to link input file: %w", err)
+		}
 	}
 
 	logger.Logger.Debug("sandbox: setup completed", "boxId", boxId)

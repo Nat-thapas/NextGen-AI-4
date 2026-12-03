@@ -9,10 +9,10 @@ import (
 )
 
 // runStdioCase runs one stdio case in its own sandbox (high isolation).
-func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, c ExecStdioCase) error {
+func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, set ExecStdioSet, c ExecStdioCase) error {
 	limit := withAutoWall(c.Limit)
 
-	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "submission.py"}, sandbox.ExecOptions{
+	options := sandbox.ExecOptions{
 		Stdin:     []byte(c.Input),
 		StdioMode: "file",
 		Env:       e.env,
@@ -21,7 +21,12 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, c
 		},
 		InputFilePaths: inputPaths(nil),
 		Limit:          toSandboxLimit(limit),
-	})
+	}
+	inputs := newBoxFiles()
+	inputs.add("", mergeFiles(set.Files, c.Files))
+	inputs.apply(&options)
+
+	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "submission.py"}, options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return err
@@ -47,13 +52,15 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, c
 func (e *execution) runStdioBatch(ctx context.Context, setIdx int, set ExecStdioSet, start int, end int) error {
 	cases := make([]batchCase, 0, end-start)
 	files := make(map[string]sandbox.ExecFileContent, end-start)
+	inputs := newBoxFiles()
 	for i, c := range set.Cases[start:end] {
 		inputName := "__" + strconv.Itoa(i) + "__input__"
 		files[inputName] = sandbox.ExecFileContent{Content: []byte(c.Input), Perm: 0644}
-		cases = append(cases, batchCase{Input: inputName, Limit: c.Limit})
+		inputs.add(caseDir(i), mergeFiles(set.Files, c.Files))
+		cases = append(cases, batchCase{Input: inputName, Cwd: caseDir(i), Limit: c.Limit})
 	}
 
-	outcomes, err := e.runBatch(ctx, "stdio", set.Limit, cases, files, nil)
+	outcomes, err := e.runBatch(ctx, "stdio", set.Limit, cases, files, nil, inputs)
 	if err != nil {
 		return err
 	}

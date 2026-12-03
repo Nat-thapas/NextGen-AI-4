@@ -3,6 +3,8 @@
 | Endpoint | Description |
 |---|---|
 | `POST /python/execute` | Run a submission against stdio and/or unit test sets. |
+| `PUT /files/:sha256` | Upload an input file to the file cache. |
+| `HEAD /files/:sha256` | Check whether an input file is cached. |
 | `GET /health` | Liveness check. Returns `200 {"status": "ok"}`. |
 
 `POST /python/execute` reads the raw body as JSON regardless of `Content-Type`.
@@ -10,11 +12,13 @@
 - [Request](#request)
   - [Stdio sets](#stdio-sets)
   - [Unit sets](#unit-sets)
+  - [Input files](#input-files)
   - [Limits](#limits)
 - [Response](#response)
   - [Statuses](#statuses)
   - [Per-level behaviour](#per-level-behaviour)
 - [Errors](#errors)
+- [File cache](#file-cache)
 - [Examples](#examples)
 
 ---
@@ -55,8 +59,9 @@ The submission runs as a script (`__name__ == "__main__"`) with the case's
 {
   "isolation_level": "medium",   // "medium" (default) | "high"
   "limit": { /* Limit */ },      // batch limit: medium only
+  "files": [ /* File */ ],       // optional; given to every case
   "cases": [
-    { "input": "1 2\n", "limit": { /* Limit */ } }
+    { "input": "1 2\n", "files": [ /* File */ ], "limit": { /* Limit */ } }
   ]
 }
 ```
@@ -65,7 +70,9 @@ The submission runs as a script (`__name__ == "__main__"`) with the case's
 |---|---|---|---|
 | `isolation_level` | string | `"medium"` | `medium` or `high`. `low` is **not** valid for stdio sets. |
 | `limit` | Limit | [batch defaults](#limits) | Applies to the whole sandbox running each batch of up to 64 cases. Used only by `medium`. |
+| `files` | `File[]` | `[]` | [Input files](#input-files) for every case of the set. |
 | `cases[].input` | string | `""` | Sent to stdin. |
+| `cases[].files` | `File[]` | `[]` | [Input files](#input-files) for this case. |
 | `cases[].limit` | Limit | [case defaults](#limits) | Applies to each case. |
 
 ### Unit sets
@@ -87,8 +94,9 @@ A case passes if its function returns without raising, so use `assert`:
 {
   "isolation_level": "low",      // "low" (default) | "medium" | "high"
   "limit": { /* Limit */ },      // set/batch limit: low & medium only
+  "files": [ /* File */ ],       // optional; given to every case
   "cases": [
-    { "script": "assert submission.add(1, 2) == 3", "limit": { /* Limit */ } }
+    { "script": "assert submission.add(1, 2) == 3", "files": [ /* File */ ], "limit": { /* Limit */ } }
   ]
 }
 ```
@@ -97,7 +105,9 @@ A case passes if its function returns without raising, so use `assert`:
 |---|---|---|---|
 | `isolation_level` | string | `"low"` | `low`, `medium` or `high`. |
 | `limit` | Limit | [batch defaults](#limits) | `low`: limit for the single pytest run. `medium`: limit for each batch of up to 64 cases. Ignored by `high`. |
+| `files` | `File[]` | `[]` | [Input files](#input-files) for every case of the set. |
 | `cases[].script` | string | — (**required**, not blank) | Body of the test function. Multi-line scripts are fine. |
+| `cases[].files` | `File[]` | `[]` | [Input files](#input-files) for this case. |
 | `cases[].limit` | Limit | [case defaults](#limits) | Used by `medium` and `high`. **Ignored by `low`.** |
 
 Things to know when writing scripts:
@@ -117,6 +127,45 @@ Things to know when writing scripts:
   `submission` persists from one test to the next.
 - Scripts run in a sandbox with no network and only the standard library plus
   whatever is installed system-wide.
+
+### Input files
+
+```jsonc
+{ "path": "data.csv", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/` or `\`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`. |
+| `sha256` | string | **Required.** SHA-256 of the content, 64 lower-case hex digits. The file must be in the [file cache](#file-cache). |
+
+- A set's `files` go to every case of the set. When a case's `files` has the
+  same `path` as the set's, the case's file replaces it for that case.
+- `path`s must be unique within one `files` list, and a list has at most
+  **64** files.
+- If any referenced file is not in the cache, the request fails with
+  [`409`](#errors) and nothing runs. Upload the files listed in `missing`
+  and retry.
+- Files are placed in the case's **working directory**, so open them with
+  relative paths (`open("data.csv")`):
+
+  | Level | Working directory |
+  |---|---|
+  | `high` | `/box` (next to `submission.py`) |
+  | `medium` (stdio and unit), `low` (unit) | `/box/cases/<i>`, one per case of the batch/set, even when the case has no files |
+
+  In `medium` stdio sets, the batch runner changes into it before running the
+  case. In unit sets, each test changes into it before importing the
+  submission and running its script, and changes back afterwards. In `low`,
+  the submission is imported only once (by the first test), so module-level
+  code that reads files sees the first test's files.
+- Input files are **read-only** (mode `0444`): writing to one fails with
+  `PermissionError`. The working directory is writable, so new files can be
+  created. In a `medium` batch, copies of the same file are hard links, so a
+  program that `chmod`s its copy and changes it can affect the other cases
+  of that batch. In `high`, every case has its own copy.
+- Files take up space in the sandbox while it runs (memory, with the Docker
+  tmpfs setup). Within one sandbox each distinct file is stored once.
 
 ### Limits
 
@@ -297,7 +346,8 @@ More unit `low` details:
 |---|---|---|
 | `400 Bad Request` | The body is not a JSON object (malformed, empty, an array and so on). | `{"errors": ["JSON parse error: <detail>"], "properties": {}}` |
 | `422 Unprocessable Entity` | A field fails validation. | A nested error tree (see below). |
-| `413 Request Entity Too Large` | The body is over 4 MiB (Fiber default). | Fiber's default error body. |
+| `409 Conflict` | Some [input files](#input-files) are not in the file cache. Nothing was run. Upload them (`PUT /files/<sha256>`) and retry. | `{"errors": ["some input files are not in the file cache; ..."], "properties": {}, "missing": ["<sha256>", ...]}`. `missing` is sorted and has no duplicates. |
+| `413 Request Entity Too Large` | The body is larger than `MAX_REQUEST_BODY_SIZE` (default 4 MiB). | `{"errors": ["the request body is larger than the maximum of 4194304 bytes"], "properties": {}}` |
 | `503 Service Unavailable` | Some part of the request waited longer than `ISOLATE_BOX_WAIT_TIMEOUT` (default 60 s) for a free sandbox, or the server is shutting down. Nothing is returned for the request's other cases; retry later. | `{"errors": ["no sandbox became available within 1m0s; try again later"], "properties": {}}` |
 | `500 Internal Server Error` | Unexpected failure in the service itself. | `{"errors": ["internal error"], "properties": {}}` |
 | `404` / `405` | Wrong path or method. | Fiber's default error body. |
@@ -330,6 +380,55 @@ Example, from the actual validator output:
   }
 }
 ```
+
+Validation happens before the file-cache check, so a request with both
+invalid fields and missing files gets `422`.
+
+---
+
+## File cache
+
+Input files are stored on the executor under their SHA-256 hash. The cache
+survives restarts and is limited to `FILE_CACHE_MAX_SIZE`: when an upload
+doesn't fit, the least recently used files are deleted, except files that a
+running request uses. A file counts as used when it is uploaded and whenever
+a request references it.
+
+Clients don't need to track what is cached. Send `/python/execute` with the
+hashes, and on `409` upload the `missing` files and retry:
+
+```bash
+sha=$(sha256sum data.csv | cut -d' ' -f1)
+curl -s -X PUT --data-binary @data.csv http://localhost:6173/files/$sha
+```
+
+(Use `--data-binary`; `-d` strips newlines.) A file evicted between the upload
+and the retry gives another `409`, so retry a limited number of times.
+
+### `PUT /files/:sha256`
+
+The body is the raw file content. Any `Content-Type` is fine, and
+`Content-Encoding` is ignored: the bytes are stored as received. The body is
+streamed to disk and hashed. It is stored only if its SHA-256 equals
+`:sha256`.
+
+| Status | When | Body |
+|---|---|---|
+| `201 Created` | The file was stored. | `{"sha256": "...", "size": 1234}` |
+| `200 OK` | The file was already cached (the body is not read). | `{"sha256": "...", "size": 1234}` |
+| `400 Bad Request` | `:sha256` is not 64 lower-case hex digits. | error body |
+| `413 Request Entity Too Large` | The file is larger than `FILE_MAX_SIZE` (default 1 GiB) or `FILE_CACHE_MAX_SIZE`. | error body |
+| `422 Unprocessable Entity` | The content's SHA-256 doesn't match `:sha256`. Nothing is stored. | error body |
+| `507 Insufficient Storage` | The file doesn't fit even after evicting every file not in use. Retry later. | error body |
+
+Error bodies have the usual shape: `{"errors": ["..."], "properties": {}}`.
+
+### `HEAD /files/:sha256`
+
+`200` if the file is cached (with its size in the `X-File-Size` header), `404`
+if not, `400` if `:sha256` is malformed. It doesn't count as using the file.
+You don't need it for the normal flow (the `409` response already says what is
+missing), but it is handy for pre-uploading.
 
 ---
 
@@ -379,5 +478,39 @@ Possible response (values are examples):
     { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0003, "memory": 0 },
     { "output": "", "passed": true, "status": "OK", "exit_code": 0, "exit_signal": 0, "time": 0.0002, "memory": 0 }
   ]]
+}
+```
+
+### Per-case input files
+
+Each case gets its own `data.txt`, and every case also gets `labels.csv`. The
+second case replaces `labels.csv` with its own version.
+
+```json
+{
+  "version": "3.13",
+  "submission": "import csv\nrows = list(csv.reader(open('labels.csv')))\nprint(open('data.txt').read().strip(), len(rows))",
+  "stdio_sets": [
+    {
+      "files": [{ "path": "labels.csv", "sha256": "<sha256 of labels.csv>" }],
+      "cases": [
+        { "files": [{ "path": "data.txt", "sha256": "<sha256 of case 1 data.txt>" }] },
+        { "files": [
+            { "path": "data.txt",   "sha256": "<sha256 of case 2 data.txt>" },
+            { "path": "labels.csv", "sha256": "<sha256 of another labels.csv>" }
+        ] }
+      ]
+    }
+  ]
+}
+```
+
+If some of these files aren't cached yet, the response is:
+
+```json
+{
+  "errors": ["some input files are not in the file cache; upload them with PUT /files/<sha256> and retry"],
+  "properties": {},
+  "missing": ["<sha256 of case 2 data.txt>"]
 }
 ```

@@ -9,9 +9,12 @@ output file and metadata file.
 Modes (``config["mode"]``):
 
 - ``stdio``: each child runs the submission as ``__main__`` with the case's
-  input file on stdin. stdout and stderr go to the case's output file.
+  input file on stdin and the case's directory (``cwd``, holding its input
+  files) as the working directory. stdout and stderr go to the case's output
+  file.
 - ``unit``: each child runs ``pytest`` on one test function
-  (``submission_test.py::<name>``). Output goes to the case's output file.
+  (``submission_test.py::<name>``). Output goes to the case's output file. The
+  test itself changes into its working directory (see unit_test_module.py).
 
 Before forking, the parent imports the heavy packages (see ``PREIMPORT_PACKAGES``)
 that the submission (and, in unit mode, the test scripts) import, so that the
@@ -50,7 +53,7 @@ PREIMPORT_PACKAGES = frozenset(
     {"numpy", "pandas", "scipy", "sklearn", "cv2", "matplotlib", "torch", "torchvision"}
 )
 
-# Unit-mode test scripts (a JSON list of strings), see unit_test_module.py.
+# Unit-mode tests (a JSON list of {"script": ..., "cwd": ...}), see unit_test_module.py.
 UNIT_TESTS_PATH = "tests.json"
 
 
@@ -69,6 +72,7 @@ class Limit(typing.TypedDict):
 
 class Case(typing.TypedDict, total=False):
     input: str  # stdio mode only
+    cwd: str  # stdio mode only: working directory, relative to the box
     name: str  # unit mode only
     output: str
     metadata: str
@@ -162,6 +166,10 @@ def setup_child(case: Case, redirect_stdin: bool) -> None:
     if os.open(case["output"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666) != 1:
         raise OSError("failed to redirect stdout")
     os.dup2(1, 2)
+
+    # After opening the input and output files, whose paths are relative to the box.
+    if case.get("cwd"):
+        os.chdir(case["cwd"])
 
 
 def run_stdio_child(submission: typing.Any) -> typing.NoReturn:
@@ -267,7 +275,7 @@ def main() -> None:
             with open(config["submission"], "r", encoding="utf-8") as f:
                 sources.append(f.read())
             with open(UNIT_TESTS_PATH, "r", encoding="utf-8") as f:
-                sources.extend(script for script in json.load(f) if isinstance(script, str))
+                sources.extend(test["script"] for test in json.load(f))
         except Exception:  # noqa: BLE001, S110  # pre-importing is only an optimization
             pass
         preimport(sources)

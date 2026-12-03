@@ -55,7 +55,10 @@ type ConfigType struct {
 	MaxSets int
 	// MaxCasesPerSet is the maximum number of cases in a single set.
 	MaxCasesPerSet int
-	Limit          ConfigLimitTypes
+	// MaxFilesPerList is the maximum number of input files of a single set
+	// or case.
+	MaxFilesPerList int
+	Limit           ConfigLimitTypes
 }
 
 const mib = 1024 * 1024
@@ -92,10 +95,11 @@ var Config = ConfigType{
 		UnitColorConfTest: env.GetEnvWithDefault("PYTHON_UNIT_COLOR_CONFTEST_SCRIPT", "./helpers/python/unit_color_conftest.py"),
 		MatplotlibCache:   env.GetEnvWithDefault("PYTHON_MATPLOTLIB_CACHE_DIR", ""),
 	},
-	Versions:       strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.13"), ","),
-	BatchSize:      64,
-	MaxSets:        16,
-	MaxCasesPerSet: 1024,
+	Versions:        strings.Split(env.GetEnvWithDefault("PYTHON_AVAILABLE_VERSIONS", "3.13"), ","),
+	BatchSize:       64,
+	MaxSets:         16,
+	MaxCasesPerSet:  1024,
+	MaxFilesPerList: 64,
 	Limit: ConfigLimitTypes{
 		Stdio: ConfigLimitKinds{
 			Default: ConfigLimitModes{

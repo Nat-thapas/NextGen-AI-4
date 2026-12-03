@@ -26,7 +26,8 @@ type caseOutcome struct {
 // output file and an isolate-style metadata file for each.
 //
 // cases must have Input/Name and Limit set; output and metadata names are
-// filled in here. files and paths are extra files to put in the sandbox.
+// filled in here. files and paths are extra files to put in the sandbox, and
+// inputs the cases' input files and working directories.
 //
 // The returned error is non-nil only for fatal errors (see isFatal); sandbox
 // failures are reported as StatusIE outcomes.
@@ -37,6 +38,7 @@ func (e *execution) runBatch(
 	cases []batchCase,
 	files map[string]sandbox.ExecFileContent,
 	paths map[string]sandbox.ExecFilePath,
+	inputs *boxFiles,
 ) ([]caseOutcome, error) {
 	outcomes := make([]caseOutcome, len(cases))
 	allIE := func() []caseOutcome {
@@ -86,13 +88,16 @@ func (e *execution) runBatch(
 	runnerPaths := inputPaths(paths)
 	runnerPaths["runner.py"] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
 
-	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "runner.py"}, sandbox.ExecOptions{
+	options := sandbox.ExecOptions{
 		Env:               e.env,
 		InputFileContents: inputFiles,
 		InputFilePaths:    runnerPaths,
 		OutputFilePaths:   outputFiles,
 		Limit:             toSandboxLimit(setLimit),
-	})
+	}
+	inputs.apply(&options)
+
+	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "runner.py"}, options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return nil, err
