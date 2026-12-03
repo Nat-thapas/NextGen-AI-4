@@ -119,7 +119,8 @@ docker compose up --build
 
 isolate needs some extra container privileges. The compose file grants exactly
 those (a minimal capability set, a custom seccomp profile and an AppArmor
-profile) instead of `privileged: true`. **See [docker/README.md](docker/README.md)**
+profile) instead of `privileged: true`. It also mounts the box root, `/tmp`
+and `/run` as size-capped tmpfs for speed. **See [docker/README.md](docker/README.md)**
 before deploying.
 
 ---

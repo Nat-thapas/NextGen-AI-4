@@ -29,7 +29,8 @@ curl http://127.0.0.1:6173/health
 EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 ```
 
-For production, copy the security settings below into your own compose file.
+For production, copy the security settings and the [tmpfs mounts](#tmpfs-mounts)
+below into your own compose file.
 
 ---
 
@@ -128,6 +129,58 @@ with a mount error after an isolate or Docker upgrade, check
   isolate doesn't need setuid.
 - `stop_grace_period` longer than `SHUTDOWN_TIMEOUT`, so in-flight requests can
   finish (or be aborted and cleaned up) before Docker kills the container.
+
+---
+
+## tmpfs mounts
+
+Every execution creates, writes and deletes files in isolate's box root, the
+executor's `TEMP_PATH` and isolate's lock directory. The compose file keeps
+these in RAM instead of the container's overlay filesystem:
+
+```yaml
+tmpfs:
+  - /var/lib/isolate:mode=755,exec,size=${EXECUTOR_BOX_TMPFS_SIZE:-4G}
+  - /tmp:mode=1777,size=${EXECUTOR_TMP_TMPFS_SIZE:-4G}
+  - /run:mode=755,size=16M
+```
+
+| Mount | Holds | Notes |
+|---|---|---|
+| `/var/lib/isolate` | isolate's box root: input files, and everything a submission writes to `/box` or `/tmp` inside the sandbox | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
+| `/tmp` | `TEMP_PATH` (`/tmp/nextgen-ai-executor`): isolate metadata files, pytest JSON reports, batch scratch files | Small files that are deleted after each request. |
+| `/run` | isolate's lock files (`/run/isolate/locks`) | They also disappear on container restart, so a crash can't leave stale locks behind. |
+
+On a local WSL2 test machine (24 threads, isolate 2.7), the change made
+requests about 10–20 % faster:
+
+| Request | Overlay filesystem | tmpfs |
+|---|---:|---:|
+| 256 trivial cases, `high` isolation | 0.52 s | 0.42 s |
+| 4 × 256 trivial cases, `medium` isolation | 0.21 s | 0.18 s |
+| 64 cases that each write 5 MiB to `/tmp`, `high` | 0.20 s | 0.18 s |
+
+Most of the time goes to starting isolate and Python, which tmpfs doesn't
+change. The gain should be larger on hosts with slower disks or a slower
+overlay filesystem.
+
+**Memory.** tmpfs contents count towards the container's memory (and the
+host's, if the container has no memory limit). isolate's `memory` limit is an
+address-space limit and doesn't cover files, and `output_size` limits each file
+but not the total. So a submission can fill the box root with many files, up to
+the tmpfs `size`. Keep the `size` caps:
+
+- The box root needs room for all `CONCURRENT_EXEC_LIMIT` boxes at once. The
+  default of 4 GiB is generous for typical submissions. Change it with
+  `EXECUTOR_BOX_TMPFS_SIZE` and `EXECUTOR_TMP_TMPFS_SIZE` (e.g. `EXECUTOR_BOX_TMPFS_SIZE=512M`).
+- tmpfs only uses memory for files that exist. The box is deleted after each
+  run, so the space is freed straight away.
+- If the box root fills up, the run that filled it and any runs writing at the
+  same time fail (usually `RE` or `IE`, often with empty output, because
+  stdout can't be written either). Later runs work normally. The disk-backed
+  default behaves the same way, only with a larger limit.
+- If you set a container memory limit (`mem_limit`), allow for the tmpfs
+  usage on top of what the sandboxed processes use.
 
 ---
 
