@@ -159,7 +159,7 @@ precedence. All values are read **once at startup**.
 | `ISOLATE_CLEANUP_TIMEOUT` | `5s` | Timeout for `isolate --cleanup`. |
 | `ISOLATE_BOX_WAIT_TIMEOUT` | `60s` | How long a set, batch or case may wait for a free box. If any part of a request waits longer, the whole request is aborted with `503`. |
 | `FILE_CACHE_PATH` | `/var/cache/nextgen-ai-executor/files` | Directory of the [input file cache](#input-files). Unlike `TEMP_PATH`, it is kept across restarts (only its `.tmp` subdirectory, holding interrupted uploads, is cleared). Must not be shared with another executor. |
-| `FILE_CACHE_MAX_SIZE` | `10G` | Total size of the cached files. When an upload doesn't fit, the least recently used files that no running request uses are deleted. |
+| `FILE_CACHE_MAX_SIZE` | `8G` | Total size of the cached files. When an upload doesn't fit, the least recently used files that no running request uses are deleted. |
 | `FILE_MAX_SIZE` | `1G` | Maximum size of one uploaded file. |
 | `INPUT_FILE_MODE` | `mount` | How [input files](#input-files) get into the sandbox: `mount` (read-only bind mounts, checked at startup) or `copy` (read-only copies in the box). Any other value aborts startup. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |

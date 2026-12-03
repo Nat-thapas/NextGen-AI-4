@@ -19,7 +19,7 @@ services:
     environment:
       LOG_LEVEL: INFO
       SHUTDOWN_TIMEOUT: 30s
-      FILE_CACHE_MAX_SIZE: ${EXECUTOR_FILE_CACHE_MAX_SIZE:-10G}
+      FILE_CACHE_MAX_SIZE: ${EXECUTOR_FILE_CACHE_MAX_SIZE:-8G}
       # "mount" (read-only bind mounts, checked at startup) or "copy". See the
       # README's "Input file modes".
       INPUT_FILE_MODE: ${EXECUTOR_INPUT_FILE_MODE:-mount}

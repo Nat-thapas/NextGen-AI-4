@@ -204,7 +204,7 @@ rebuilds:
 services:
   executor:
     environment:
-      FILE_CACHE_MAX_SIZE: ${EXECUTOR_FILE_CACHE_MAX_SIZE:-10G}
+      FILE_CACHE_MAX_SIZE: ${EXECUTOR_FILE_CACHE_MAX_SIZE:-8G}
     volumes:
       - executor-files:/var/cache/nextgen-ai-executor
 
