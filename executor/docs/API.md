@@ -5,7 +5,7 @@
 | `POST /python/execute` | Run a submission against stdio and/or unit test sets. |
 | `PUT /files/:sha256` | Upload an input file to the file cache. |
 | `HEAD /files/:sha256` | Check whether an input file is cached. |
-| `GET /health` | Liveness check. Returns `200 {"status": "ok"}`. |
+| `GET /health` | Liveness check. Returns `200 {"status": "ok", "fork_servers": {...}}`, with the state of each [fork server](FORK_SERVER.md#supervision-and-fallback) by Python version and kind, e.g. `{"3.13": {"light": "ready", "heavy": "ready"}}` (empty with `PYTHON_FORK_SERVER=off`). |
 
 `POST /python/execute` reads the raw body as JSON regardless of `Content-Type`.
 
@@ -57,7 +57,7 @@ The submission runs as a script (`__name__ == "__main__"`) with the case's
 
 ```jsonc
 {
-  "isolation_level": "medium",   // "medium" (default) | "high"
+  "isolation_level": "medium",   // "medium" (default) | "high" | "extra_high"
   "limit": { /* Limit */ },      // batch limit: medium only
   "files": [ /* File */ ],       // optional; given to every case
   "cases": [
@@ -68,7 +68,7 @@ The submission runs as a script (`__name__ == "__main__"`) with the case's
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `isolation_level` | string | `"medium"` | `medium` or `high`. `low` is **not** valid for stdio sets. |
+| `isolation_level` | string | `"medium"` | `medium`, `high` or `extra_high` (see the README's [Isolation levels](../README.md#isolation-levels)). `low` is **not** valid for stdio sets. |
 | `limit` | Limit | [batch defaults](#limits) | Applies to the whole sandbox running each batch of up to 64 cases. Used only by `medium`. |
 | `files` | `File[]` | `[]` | [Input files](#input-files) for every case of the set. |
 | `cases[].input` | string | `""` | Sent to stdin. |
@@ -92,7 +92,7 @@ A case passes if its function returns without raising, so use `assert`:
 
 ```jsonc
 {
-  "isolation_level": "low",      // "low" (default) | "medium" | "high"
+  "isolation_level": "low",      // "low" (default) | "medium" | "high" | "extra_high"
   "limit": { /* Limit */ },      // set/batch limit: low & medium only
   "files": [ /* File */ ],       // optional; given to every case
   "cases": [
@@ -103,12 +103,12 @@ A case passes if its function returns without raising, so use `assert`:
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `isolation_level` | string | `"low"` | `low`, `medium` or `high`. |
-| `limit` | Limit | [batch defaults](#limits) | `low`: limit for the single pytest run. `medium`: limit for each batch of up to 64 cases. Ignored by `high`. |
+| `isolation_level` | string | `"low"` | `low`, `medium`, `high` or `extra_high`. |
+| `limit` | Limit | [batch defaults](#limits) | `low`: limit for the single pytest run. `medium`: limit for each batch of up to 64 cases. Ignored by `high` and `extra_high`. |
 | `files` | `File[]` | `[]` | [Input files](#input-files) for every case of the set. |
 | `cases[].script` | string | — (**required**, not blank) | Body of the test function. Multi-line scripts are fine. |
 | `cases[].files` | `File[]` | `[]` | [Input files](#input-files) for this case. |
-| `cases[].limit` | Limit | [case defaults](#limits) | Used by `medium` and `high`. **Ignored by `low`.** In `medium`, it must fit within the set's `limit` (see [Limits](#medium-case-limits)). |
+| `cases[].limit` | Limit | [case defaults](#limits) | Used by `medium`, `high` and `extra_high`. **Ignored by `low`.** In `medium`, it must fit within the set's `limit` (see [Limits](#medium-case-limits)). |
 
 Things to know when writing scripts:
 
@@ -136,7 +136,7 @@ Things to know when writing scripts:
 
 | Field | Type | Notes |
 |---|---|---|
-| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/`, `\`, `:` or `=`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`, or one of pytest's config files (`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `pyproject.toml`, `tox.ini`, `setup.cfg`), which pytest would read in `high` unit sets. |
+| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/`, `\`, `:` or `=`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`, or one of pytest's config files (`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `pyproject.toml`, `tox.ini`, `setup.cfg`), which pytest would read in `high` and `extra_high` unit sets. |
 | `sha256` | string | **Required.** SHA-256 of the content, 64 lower-case hex digits. The file must be in the [file cache](#file-cache). |
 
 - A set's `files` go to every case of the set. When a case's `files` has the
@@ -151,7 +151,7 @@ Things to know when writing scripts:
 
   | Level | Working directory |
   |---|---|
-  | `high` | `/box` (next to `submission.py`) |
+  | `high`, `extra_high` | `/box` (next to `submission.py`) |
   | `medium` (stdio and unit), `low` (unit) | `/box/cases/<i>`, one per case of the batch/set, even when the case has no files |
 
   In `medium` stdio sets, the batch runner changes into it before running the
@@ -205,7 +205,7 @@ fields get the default for that context.
   effectively **cannot start threads or subprocesses**: the limit is enforced
   per user (`RLIMIT_NPROC`), all cases of a batch share one sandbox user, and
   the batch's processes already exceed the per-case maximum of 4. Use `high`
-  for programs that need threads (e.g. `threading`, `multiprocessing`, torch
+  or `extra_high` for programs that need threads (e.g. `threading`, `multiprocessing`, torch
   `DataLoader` workers).
 - Values above the maximum are rejected with `422`.
 - <a id="medium-case-limits"></a>In `medium`, the set's `limit` applies to the
@@ -248,13 +248,42 @@ many cases run in parallel):
 |---|---|---|---|---|---|---|---|
 | CPU time | 0.07 s | 0.08 s | 0.3 s | 0.3 s | 0.7 s | 1.2 s | 2.2 s |
 
-In `high`, every case pays this cost: 10 cases importing torchvision take up
-to ~3.5 s of CPU time each (24-core machine, defaults). In `medium`, the batch
-runner usually imports these packages once for the whole batch (see
-[pre-importing](#medium-preimport) below), so cases barely pay it. Code that
+In `extra_high`, every case pays this cost: 10 cases importing torchvision
+take up to ~3.5 s of CPU time each (24-core machine, defaults). In `low`,
+`medium` and `high`, programs normally start from a
+[fork server](#fork-servers) that has already imported them, so they don't
+pay it (and in `medium`, without fork servers, the batch runner imports them
+once for the whole batch, see [pre-importing](#medium-preimport) below). Code that
 does real work on top of importing torch/torchvision may need a higher
 `time.cpu`. A case stuck in an infinite loop runs for 5 s of CPU time (up to
 20 s of wall time) before it gets `TLE`.
+
+<a id="fork-servers"></a>**Fork servers.** In `low`, `medium` and `high`,
+the program (in `medium`, the batch runner; in `low`, pytest) is normally
+forked from a fork server: a Python process that has already imported pytest
+and, for code that mentions numpy, pandas, scipy, sklearn, cv2, matplotlib,
+torch or torchvision, all of those packages and their common submodules. See
+[FORK_SERVER.md](FORK_SERVER.md). What this changes in the response:
+
+- `time` doesn't include importing the pre-imported packages, and in `medium`
+  and `low` the batch runner's pre-imports are already done, so they don't
+  count towards the set-level `time.cpu` either. It does include ~10 ms of
+  CPU time for tearing down the inherited memory when the program exits
+  (~1 ms for code that doesn't mention the heavy packages).
+- `memory` includes the fork server's memory that the program inherited:
+  ~25 MiB for code that doesn't mention the heavy packages, ~330–380 MiB for
+  code that does, even when it uses little itself.
+- The `memory` limit is an address-space limit, and the address space
+  inherited from the heavy fork server (~1.2 GiB) counts towards it, leaving
+  ~0.8 GiB of the default 2 GiB for the program. Raise the limit for code that
+  needs more.
+- Import-time side effects and warnings of the pre-imported packages happen
+  once, in the fork server, and don't appear in `output`.
+
+Use `extra_high` when `time` and `memory` must be accurate: it always starts a
+new interpreter. When no fork server is ready (they're starting, disabled or
+turned off, see `GET /health`), the other levels start a new interpreter too,
+and `high` measures like `extra_high`.
 
 > In `medium`, a batch runs up to 64 cases **in parallel inside one sandbox**.
 > - <a id="medium-preimport"></a>**Pre-importing.** Before forking the cases,
@@ -342,7 +371,7 @@ Statuses are checked in this order, and the first match wins:
 | `TLE` | Time limit exceeded | The process was killed for timing out, or used more CPU or wall time than its limit. |
 | `MLE` | Memory limit exceeded | A non-zero exit whose output ends with an allocation failure (`MemoryError`, numpy's `_ArrayMemoryError`, torch's `can't allocate memory`, `std::bad_alloc`, …), **or** peak RSS > `memory`, **or** a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. |
 | `OLE` | Output limit exceeded | A non-zero exit, and output length ≥ `output_size`. |
-| `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**, and in `medium` and `high`, a test whose process exited with code 0 before its script finished (e.g. the code called `os._exit(0)`); `exit_code` is then `0`. |
+| `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**, and in `medium`, `high` and `extra_high`, a test whose process exited with code 0 before its script finished (e.g. the code called `os._exit(0)`); `exit_code` is then `0`. |
 | `OK` | Ran to completion | Exit code 0. For stdio this does **not** mean the output is correct. |
 
 Because the limits are enforced by the operating system, `TLE`, `MLE` and
@@ -352,8 +381,8 @@ Because the limits are enforced by the operating system, `TLE`, `MLE` and
 
 | | `output` | `time` / `memory` | `passed` |
 |---|---|---|---|
-| Stdio `medium` / `high` | stdout + stderr | measured for each case | — |
-| Unit `high` / `medium` | full pytest terminal output for that test | measured for each case | `status == "OK"`: exit code 0, and the test's script ran to the end |
+| Stdio `medium` / `high` / `extra_high` | stdout + stderr | measured for each case (see [fork servers](#fork-servers) for `medium` and `high`) | — |
+| Unit `medium` / `high` / `extra_high` | full pytest terminal output for that test | measured for each case (see [fork servers](#fork-servers) for `medium` and `high`) | `status == "OK"`: exit code 0, and the test's script ran to the end |
 | Unit `low` | Failure report only (pytest `longrepr` for setup/call/teardown). Empty when the test passed. | `time` = pytest's duration for the test (wall-clock); `memory` = peak memory of the whole pytest run, the same for every test in the set | pytest outcome is `passed` |
 
 More unit `low` details:

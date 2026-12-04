@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -65,6 +66,17 @@ type ExecOptions struct {
 	InputFileLinks  map[string]string
 	OutputFilePaths map[string]ExecFilePath // Copy from key to value
 	Limit           ExecLimit
+	// Injector, if set, runs the program by forking a pre-started process
+	// into the box instead of having isolate start command (see inject.go
+	// and docs/FORK_SERVER.md). InjectArgv is the program for it: the
+	// interpreter's arguments, which command must run the same way. If the
+	// injector fails before the program starts, command is run normally.
+	// Not supported with StdioMode "pipe".
+	Injector   Injector
+	InjectArgv []string
+	// InjectOnly makes Execute fail instead of running command normally when
+	// the injector fails (for checking the injector itself).
+	InjectOnly bool
 }
 
 type ExecResult struct {
@@ -181,7 +193,10 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 
 	setupEG := errgroup.Group{}
 
+	// stdinFile is the program's stdin, relative to the box ("" = none).
+	stdinFile := ""
 	if options.StdioMode == "file" && len(options.Stdin) > 0 {
+		stdinFile = Config.Path.Stdin
 		setupEG.Go(func() error {
 			destinationPath := filepath.Join(boxRoot, Config.Path.Stdin)
 			if err := os.WriteFile(destinationPath, options.Stdin, 0644); err != nil {
@@ -191,7 +206,6 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 			logger.Logger.Debug("sandbox: created stdin file", "boxId", boxId, "destinationPath", destinationPath)
 			return nil
 		})
-		isolateArgs = append(isolateArgs, "-i", Config.Path.Stdin)
 	}
 
 	for name, source := range options.InputFilePaths {
@@ -241,7 +255,51 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		isolateArgs = append(isolateArgs, readOnlyArgs...)
 	}
 
+	for _, rule := range Config.Path.ExtraDirs {
+		isolateArgs = append(isolateArgs, "--dir="+rule)
+	}
+
 	logger.Logger.Debug("sandbox: setup completed", "boxId", boxId)
+
+	execWallTimeout := options.Limit.Time.Wall
+	if execWallTimeout == 0 {
+		if options.Limit.Time.CPU >= 0 {
+			execWallTimeout = max(options.Limit.Time.CPU*4, options.Limit.Time.CPU+4*time.Second)
+		} else {
+			execWallTimeout = Config.Timeout.WallDefault
+		}
+	}
+
+	b := box{id: boxId, root: boxRoot, metadataPath: metadataPath, args: isolateArgs, wall: execWallTimeout}
+
+	if options.Injector != nil && options.StdioMode != "pipe" {
+		res, started, err := b.runInjected(ctx, stdinFile, options)
+		if started || ctx.Err() != nil || options.InjectOnly {
+			return res, err
+		}
+		// Nothing has run in the box yet, so run the command normally.
+		logger.Logger.Warn("sandbox: fork server failed, running the command normally", "boxId", boxId, "error", err)
+	}
+
+	return b.run(ctx, command, stdinFile, options)
+}
+
+// box is a sandbox that has been set up for one Execute call.
+type box struct {
+	id           string
+	root         string
+	metadataPath string
+	args         []string      // isolate's --run arguments so far: the box, metadata file and directory rules
+	wall         time.Duration // the program's wall-clock limit
+}
+
+// run runs command in the box with isolate.
+func (b box) run(ctx context.Context, command []string, stdinFile string, options ExecOptions) (ExecResult, error) {
+	isolateArgs := slices.Clone(b.args)
+
+	if stdinFile != "" {
+		isolateArgs = append(isolateArgs, "-i", stdinFile)
+	}
 
 	if options.StdioMode == "file" {
 		isolateArgs = append(isolateArgs, "-o", Config.Path.Stdout)
@@ -256,15 +314,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		isolateArgs = append(isolateArgs, "-t", strconv.FormatFloat(options.Limit.Time.CPU.Seconds(), 'f', 3, 64))
 	}
 
-	execWallTimeout := options.Limit.Time.Wall
-	if execWallTimeout == 0 {
-		if options.Limit.Time.CPU >= 0 {
-			execWallTimeout = max(options.Limit.Time.CPU*4, options.Limit.Time.CPU+4*time.Second)
-		} else {
-			execWallTimeout = Config.Timeout.WallDefault
-		}
-	}
-	isolateArgs = append(isolateArgs, "-w", strconv.FormatFloat(execWallTimeout.Seconds(), 'f', 3, 64))
+	isolateArgs = append(isolateArgs, "-w", strconv.FormatFloat(b.wall.Seconds(), 'f', 3, 64))
 
 	if options.Limit.Memory >= 0 {
 		isolateArgs = append(isolateArgs, "-m", strconv.Itoa((options.Limit.Memory+1023)/1024))
@@ -284,34 +334,22 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		isolateArgs = append(isolateArgs, "-f", strconv.Itoa((options.Limit.OutputSize+1023)/1024))
 	}
 
-	for _, rule := range Config.Path.ExtraDirs {
-		isolateArgs = append(isolateArgs, "--dir="+rule)
-	}
-
-	if len(options.Env) > 0 {
-		for key, value := range options.Env {
-			isolateArgs = append(isolateArgs, "-E", key+"="+value)
-		}
+	for key, value := range options.Env {
+		isolateArgs = append(isolateArgs, "-E", key+"="+value)
 	}
 
 	isolateArgs = append(isolateArgs, "--")
 	isolateArgs = append(isolateArgs, command...)
 
-	logger.Logger.Debug("sandbox: executing command", "boxId", boxId, "command", Config.Path.Isolate+" "+strings.Join(isolateArgs, " "))
+	logger.Logger.Debug("sandbox: executing command", "boxId", b.id, "command", Config.Path.Isolate+" "+strings.Join(isolateArgs, " "))
 
-	execCmdCtx, execCmdCancel := context.WithTimeout(ctx, execWallTimeout+Config.Timeout.Isolate.Exec)
+	execCmdCtx, execCmdCancel := context.WithTimeout(ctx, b.wall+Config.Timeout.Isolate.Exec)
 	defer execCmdCancel()
 
-	execCmd := exec.CommandContext(execCmdCtx, Config.Path.Isolate, isolateArgs...)
+	execCmd := b.isolateCommand(execCmdCtx, isolateArgs)
 	if options.StdioMode == "pipe" {
 		execCmd.Stdin = bytes.NewReader(options.Stdin)
-	} else {
-		execCmd.Stdin = nil
 	}
-	// On cancellation, ask isolate to stop (it kills the box's processes on
-	// SIGTERM). If it doesn't exit within WaitDelay it is killed outright.
-	execCmd.Cancel = func() error { return execCmd.Process.Signal(syscall.SIGTERM) }
-	execCmd.WaitDelay = Config.Timeout.WaitDelay
 	execOutput, execErr := execCmd.CombinedOutput()
 
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -326,72 +364,25 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		}
 	}
 
-	logger.Logger.Debug("sandbox: executed command", "boxId", boxId, "output", execOutput, "exitCode", exitCode)
+	logger.Logger.Debug("sandbox: executed command", "boxId", b.id, "output", execOutput, "exitCode", exitCode)
 
-	teardownEG := errgroup.Group{}
-
-	var stdout []byte
-
+	var metadata ExecResultMeta
+	stdout, err := b.teardown(options, func() error {
+		var err error
+		metadata, err = ParseMetadata(b.metadataPath)
+		if err != nil {
+			logger.Logger.Error("sandbox: failed to parse metadata", "boxId", b.id, "error", err, "metadataPath", b.metadataPath)
+			return fmt.Errorf("failed to parse metadata: %w", err)
+		}
+		logger.Logger.Debug("sandbox: parsed metadata", "boxId", b.id, "metadataPath", b.metadataPath)
+		return nil
+	})
+	if err != nil {
+		return ExecResult{}, err
+	}
 	if options.StdioMode == "pipe" {
 		stdout = execOutput
 	}
-
-	if options.StdioMode == "file" {
-		teardownEG.Go(func() error {
-			var err error
-			sourcePath := filepath.Join(boxRoot, Config.Path.Stdout)
-			stdout, err = os.ReadFile(filepath.Join(boxRoot, Config.Path.Stdout))
-			if err != nil {
-				stdout = []byte{}
-				logger.Logger.Warn("sandbox: failed to read stdout file", "boxId", boxId, "error", err, "sourcePath", sourcePath)
-			} else {
-				logger.Logger.Debug("sandbox: read stdout file", "boxId", boxId, "sourcePath", sourcePath)
-			}
-			return nil
-		})
-	}
-
-	for name, destination := range options.OutputFilePaths {
-		teardownEG.Go(func() error {
-			sourcePath := filepath.Join(boxRoot, name)
-			if err := file.CopyFile(destination.Path, sourcePath, destination.Perm); errors.Is(err, os.ErrNotExist) {
-				// Expected when the program was stopped (e.g. by a limit) before writing it.
-				logger.Logger.Debug("sandbox: output file was not created", "boxId", boxId, "sourcePath", sourcePath)
-			} else if err != nil {
-				logger.Logger.Warn("sandbox: failed to copy output file", "boxId", boxId, "error", err, "sourcePath", sourcePath, "destinationPath", destination.Path)
-			} else {
-				logger.Logger.Debug("sandbox: copied output file", "boxId", boxId, "sourcePath", sourcePath, "destinationPath", destination.Path)
-			}
-			return nil
-		})
-	}
-
-	var metadata ExecResultMeta
-
-	teardownEG.Go(func() error {
-		defer func() {
-			err := os.Remove(metadataPath)
-			if err != nil {
-				logger.Logger.Warn("sandbox: failed to delete metadata", "boxId", boxId, "error", err, "metadataPath", metadataPath)
-			}
-		}()
-
-		var err error
-		metadata, err = ParseMetadata(metadataPath)
-		if err != nil {
-			logger.Logger.Error("sandbox: failed to parse metadata", "boxId", boxId, "error", err, "metadataPath", metadataPath)
-			return fmt.Errorf("failed to parse metadata: %w", err)
-		}
-		logger.Logger.Debug("sandbox: parsed metadata", "boxId", boxId, "metadataPath", metadataPath)
-		return nil
-	})
-
-	if err := teardownEG.Wait(); err != nil {
-		logger.Logger.Error("sandbox: failed to teardown sandbox", "boxId", boxId, "error", err)
-		return ExecResult{}, fmt.Errorf("failed to teardown sandbox: %w", err)
-	}
-
-	logger.Logger.Debug("sandbox: teardown completed", "boxId", boxId)
 
 	return ExecResult{
 		ExitCode:      exitCode,
@@ -399,6 +390,72 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		IsolateOutput: execOutput,
 		Metadata:      metadata,
 	}, nil
+}
+
+// isolateCommand returns an isolate command with args. Its stdin is
+// /dev/null unless the caller sets it.
+func (b box) isolateCommand(ctx context.Context, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, Config.Path.Isolate, args...)
+	// On cancellation, ask isolate to stop (it kills the box's processes on
+	// SIGTERM). If it doesn't exit within WaitDelay it is killed outright.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = Config.Timeout.WaitDelay
+	return cmd
+}
+
+// teardown collects the results of a finished run: it reads the stdout file
+// (StdioMode "file") and copies the output files out of the box, while
+// running readMeta, then deletes isolate's metadata file.
+func (b box) teardown(options ExecOptions, readMeta func() error) ([]byte, error) {
+	defer func() {
+		if err := os.Remove(b.metadataPath); err != nil {
+			logger.Logger.Warn("sandbox: failed to delete metadata", "boxId", b.id, "error", err, "metadataPath", b.metadataPath)
+		}
+	}()
+
+	teardownEG := errgroup.Group{}
+
+	var stdout []byte
+
+	if options.StdioMode == "file" {
+		teardownEG.Go(func() error {
+			var err error
+			sourcePath := filepath.Join(b.root, Config.Path.Stdout)
+			stdout, err = os.ReadFile(sourcePath)
+			if err != nil {
+				stdout = []byte{}
+				logger.Logger.Warn("sandbox: failed to read stdout file", "boxId", b.id, "error", err, "sourcePath", sourcePath)
+			} else {
+				logger.Logger.Debug("sandbox: read stdout file", "boxId", b.id, "sourcePath", sourcePath)
+			}
+			return nil
+		})
+	}
+
+	for name, destination := range options.OutputFilePaths {
+		teardownEG.Go(func() error {
+			sourcePath := filepath.Join(b.root, name)
+			if err := file.CopyFile(destination.Path, sourcePath, destination.Perm); errors.Is(err, os.ErrNotExist) {
+				// Expected when the program was stopped (e.g. by a limit) before writing it.
+				logger.Logger.Debug("sandbox: output file was not created", "boxId", b.id, "sourcePath", sourcePath)
+			} else if err != nil {
+				logger.Logger.Warn("sandbox: failed to copy output file", "boxId", b.id, "error", err, "sourcePath", sourcePath, "destinationPath", destination.Path)
+			} else {
+				logger.Logger.Debug("sandbox: copied output file", "boxId", b.id, "sourcePath", sourcePath, "destinationPath", destination.Path)
+			}
+			return nil
+		})
+	}
+
+	teardownEG.Go(readMeta)
+
+	if err := teardownEG.Wait(); err != nil {
+		logger.Logger.Error("sandbox: failed to teardown sandbox", "boxId", b.id, "error", err)
+		return nil, fmt.Errorf("failed to teardown sandbox: %w", err)
+	}
+
+	logger.Logger.Debug("sandbox: teardown completed", "boxId", b.id)
+	return stdout, nil
 }
 
 // prepareReadOnlyFiles creates the mount points for ReadOnlyFiles and returns

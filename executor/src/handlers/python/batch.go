@@ -29,7 +29,8 @@ type caseOutcome struct {
 //
 // cases must have Input/Name and Limit set, and may have a Marker; output and
 // metadata names are filled in here. files and paths are extra files to put in the sandbox, and
-// inputs the cases' input files and working directories.
+// inputs the cases' input files and working directories. sources is the code
+// the batch runs, which picks the fork server.
 //
 // The returned error is non-nil only for fatal errors (see isFatal); sandbox
 // failures are reported as StatusIE outcomes.
@@ -41,6 +42,7 @@ func (e *execution) runBatch(
 	files map[string]sandbox.ExecFileContent,
 	paths map[string]sandbox.ExecFilePath,
 	inputs *boxFiles,
+	sources ...string,
 ) ([]caseOutcome, error) {
 	outcomes := make([]caseOutcome, len(cases))
 	allIE := func() []caseOutcome {
@@ -102,7 +104,7 @@ func (e *execution) runBatch(
 	}
 	inputs.apply(&options)
 
-	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "runner.py"}, options)
+	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, []string{"runner.py"}, sources...), options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return nil, err

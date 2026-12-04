@@ -20,7 +20,10 @@ their SHA-256 hash, so they aren't sent again with every submission (see
 [Input files](#input-files)).
 
 Each test set picks an **isolation level**, which trades speed for isolation
-(see [Isolation levels](#isolation-levels)).
+(see [Isolation levels](#isolation-levels)). Except in the strictest level,
+programs are forked from pre-started Python processes that have already
+imported the heavy packages, so they don't pay for importing torch and the
+like (see [docs/FORK_SERVER.md](docs/FORK_SERVER.md)).
 
 > The full request and response format is in **[docs/API.md](docs/API.md)**.
 
@@ -129,8 +132,9 @@ docker compose up --build
 isolate needs some extra container privileges. The compose file grants exactly
 those (a minimal capability set, a custom seccomp profile and an AppArmor
 profile) instead of `privileged: true`. It also mounts the box root, `/tmp`
-and `/run` as size-capped tmpfs for speed. **See [docker/README.md](docker/README.md)**
-before deploying.
+and `/run` as size-capped tmpfs for speed, and runs an init as PID 1
+(`init: true`) for the [fork servers](docs/FORK_SERVER.md#operations).
+**See [docker/README.md](docker/README.md)** before deploying.
 
 ---
 
@@ -167,6 +171,10 @@ precedence. All values are read **once at startup**.
 | `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit); also pre-imports packages for low-isolation unit sets. |
 | `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
+| `PYTHON_FORK_SERVER` | `on` | `on` or `off`: whether to start [fork servers](docs/FORK_SERVER.md) (a light and a heavy one per Python version). They need the executor to run as root; otherwise they turn themselves off and programs start a new interpreter. Any other value aborts startup. |
+| `PYTHON_FORK_SERVER_SCRIPT` | `./helpers/python/fork_server.py` | The fork server. |
+| `PYTHON_FORK_SERVER_ANCHOR` | `/usr/local/libexec/nextgen-executor/anchor` | The fork servers' anchor, built from `helpers/anchor/anchor.c` (`gcc -static -O2 -o anchor helpers/anchor/anchor.c`; the Docker image does this). It runs inside the sandbox, so it must be in a directory visible there, such as under `/usr`. If it's missing, the fork servers turn themselves off. |
+| `PYTHON_FORK_SERVER_START_TIMEOUT` | `120s` | How long a fork server may take to import its packages and become ready before it's restarted. |
 | `PYTHON_MATPLOTLIB_CACHE_DIR` | *(empty)* | Directory with a pre-built matplotlib font cache, copied into every sandbox. Without it, matplotlib rebuilds its cache on every run: that is slow, and it starts a thread, which fails under the default 1-process limit. Build it with `MPLCONFIGDIR=<dir> python3 -c "import matplotlib.pyplot"`, and rebuild it when matplotlib is upgraded. The Docker image does this at build time. |
 
 Durations use Go syntax (`500ms`, `5s`, `1m`). Sizes are a number of bytes,
@@ -199,14 +207,20 @@ environment variables. See [docs/API.md § Limits](docs/API.md#limits).
 |---|:-:|:-:|---|
 | `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) The heavy packages the code uses are imported before the tests start, as in `medium`, so the first test that uses one isn't charged for importing it. |
 | `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
-| `high` | ✅ | ✅ | **One sandbox per case.** Strongest isolation and the most accurate measurements, but slowest, and it uses the most boxes. |
+| `high` | ✅ | ✅ | **One sandbox per case**, with the program forked from a fork server: it starts with the heavy packages already imported. Cases are fully isolated from each other, but `time` doesn't include importing those packages and `memory` includes the fork server's memory. |
+| `extra_high` | ✅ | ✅ | **One sandbox and a new interpreter per case.** Slowest, but the most accurate measurements: use it when `time` or `memory` matters. |
+
+`low`, `medium` and `high` run in a process forked from a fork server when
+one is ready (see [docs/FORK_SERVER.md](docs/FORK_SERVER.md)). Otherwise (for
+example `PYTHON_FORK_SERVER=off`, or the executor not running as root) they
+start a new interpreter, and `high` behaves like `extra_high`.
 
 All sets and batches in a request run concurrently. They queue for the shared
 pool of `CONCURRENT_EXEC_LIMIT` boxes.
 
 In `medium` and `low`, every case has its own working directory inside the
-shared sandbox (`/box/cases/<i>`), holding its input files. In `high`, the
-working directory is `/box` itself.
+shared sandbox (`/box/cases/<i>`), holding its input files. In `high` and
+`extra_high`, the working directory is `/box` itself.
 
 ---
 
@@ -288,6 +302,9 @@ Other things to keep in mind:
 .
 ├── src/
 │   ├── main.go                  # Entry point: Fiber app, listener, /health, graceful shutdown
+│   ├── forkserver/
+│   │   ├── forkserver.go        # Starts and supervises the fork servers, sends them jobs
+│   │   └── config.go            # PYTHON_FORK_SERVER* settings
 │   ├── filecache/
 │   │   ├── filecache.go         # Content-addressed input file cache: store, pin, LRU eviction
 │   │   └── config.go            # Cache path and size limits
@@ -301,12 +318,14 @@ Other things to keep in mind:
 │   │   ├── batch.go             # Shared medium-isolation batch execution
 │   │   ├── files.go             # Placing input files in the sandbox (per-case directories, mounts or copies)
 │   │   ├── check.go             # Startup check that input files can be bind-mounted (INPUT_FILE_MODE=mount)
+│   │   ├── forkserver.go        # Choosing a fork server for the code, the fork servers' startup probe
 │   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
 │   │   ├── schema.go            # Request/response types + zog validation schemas
 │   │   ├── limits.go            # Case limit defaults and checks against the set limit (medium)
 │   │   └── config.go            # Interpreter paths, versions, request caps, limit defaults & maxima
 │   ├── sandbox/
 │   │   ├── sandbox.go           # isolate wrapper: box pool, init/run/cleanup, file I/O
+│   │   ├── inject.go            # Running a program by forking it into a box (the anchor, Injector)
 │   │   ├── metadata.go          # Parser for isolate's --meta file format
 │   │   └── config.go            # isolate paths, timeouts, concurrency
 │   └── utils/
@@ -314,13 +333,20 @@ Other things to keep in mind:
 │       ├── file/                # File copy helper
 │       ├── logger/              # slog logger
 │       └── response/            # Error response helper
+├── helpers/anchor/
+│   └── anchor.c                 # Fork servers' anchor: hands a sandbox's namespaces to the executor (runs inside the sandbox)
 ├── helpers/python/
 │   ├── batch_runner.py          # Medium-isolation runner, low-isolation pre-import (runs inside the sandbox)
+│   ├── fork_server.py           # Fork server: pre-imports packages, forks programs into boxes (runs outside, as root)
 │   ├── unit_test_module.py      # Builds pytest tests from unit-test scripts (runs inside the sandbox)
 │   └── unit_color_conftest.py   # Colours low-isolation failure reports
 ├── tests/
 │   ├── integration_test.go      # Black-box tests against real isolate
-│   └── files_test.go            # Input file and file cache tests
+│   ├── files_test.go            # Input file and file cache tests
+│   └── forkserver_test.go       # Fork server tests (high vs extra_high, sandboxing)
+├── docs/
+│   ├── API.md                   # Request/response reference
+│   └── FORK_SERVER.md           # How fork servers work, and their security
 ├── docker/
 │   ├── README.md                # Container security settings explained
 │   ├── requirements.txt         # Python packages installed in the image
@@ -350,6 +376,9 @@ running against the same box root.
 
 The scientific-package tests skip if those packages aren't installed (visible
 inside the sandbox). If importing them fails for any other reason, they fail.
+The fork server tests that need fork servers skip unless the server reports
+them ready in `GET /health`: a local non-root server doesn't start them, so
+run the tests against the Docker container (below) to test them.
 
 To test a running executor instead, such as the Docker container, point the
 tests at it:
@@ -371,7 +400,14 @@ the startup check) are skipped in that mode.
 
 ## Operational notes
 
-- **Health check.** `GET /health` returns `200 {"status":"ok"}`.
+- **Health check.** `GET /health` returns `200` with `{"status": "ok"}` and the
+  state of each fork server (`fork_servers`, see
+  [docs/FORK_SERVER.md](docs/FORK_SERVER.md#supervision-and-fallback)).
+- **Fork servers.** One light (~30 MiB) and one heavy (~480 MiB) per Python
+  version. The heavy one takes ~5 s of CPU time to start, in the background.
+  Restart the executor after upgrading Python packages. In a container, run an
+  init as PID 1 (`init: true`, as in `docker-compose.yml`): it reaps the jobs
+  of a fork server that dies.
 - **No authentication.** Anyone who can reach the socket or port can run code
   in the sandbox. Use the Unix socket, or a private network, and control access
   to the socket's directory, since the socket file itself is world-writable.

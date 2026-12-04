@@ -215,7 +215,7 @@ func testFilesStdio(t *testing.T, s *server) {
 		"blob = hashlib.sha256(open('blob.bin', 'rb').read()).hexdigest() if os.path.exists('blob.bin') else '-'\n" +
 		"print(open('shared.txt').read(), data, blob, sep='|')\n"
 
-	for _, level := range []string{"medium", "high"} {
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			t.Parallel()
 			set := map[string]any{
@@ -247,7 +247,7 @@ func testFilesUnit(t *testing.T, s *server) {
 		"INITIAL = open('data.txt').read() if os.path.exists('data.txt') else None\n" +
 		"def read(name):\n    return open(name).read()\n"
 
-	for _, level := range []string{"low", "medium", "high"} {
+	for _, level := range []string{"low", "medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			if level == "low" && !lowAvailable {
 				t.Skip("pytest-json-report not available inside the sandbox")
@@ -342,7 +342,7 @@ print("mounted" if os.stat("shared.txt").st_dev != os.stat(".").st_dev else "cop
 		submission, want = readOnlyCopySubmission, "blocked blocked\nmine S\ncopied\n"
 	}
 	shared := fileOn(t, s, "shared.txt", "S")
-	for _, level := range []string{"medium", "high"} {
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			set := map[string]any{
 				"isolation_level": level,

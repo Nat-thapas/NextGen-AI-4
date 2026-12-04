@@ -261,6 +261,32 @@ func mustExecute(t testing.TB, s *server, body any) response {
 	return res
 }
 
+// forkServersReady reports whether all of the server's fork servers are
+// ready (see GET /health), i.e. whether programs in every level except
+// extra_high are forked from them.
+func forkServersReady(t testing.TB, s *server) bool {
+	resp, err := http.Get(s.url + "/health")
+	if err != nil {
+		fatalf(t, "GET /health: %v", err)
+	}
+	defer resp.Body.Close()
+	var health struct {
+		ForkServers map[string]map[string]string `json:"fork_servers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		fatalf(t, "decode /health: %v", err)
+	}
+	kinds := health.ForkServers[pythonVersion]
+	return len(kinds) > 0 && kinds["light"] == "ready" && kinds["heavy"] == "ready"
+}
+
+func pyBool(b bool) string {
+	if b {
+		return "True"
+	}
+	return "False"
+}
+
 func fatalf(t testing.TB, format string, args ...any) {
 	if t == nil {
 		panic(fmt.Sprintf(format, args...))
@@ -369,7 +395,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestStdio(t *testing.T) {
-	for _, level := range []string{"medium", "high"} {
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			t.Parallel()
 			tests := []struct {
@@ -464,7 +490,7 @@ func TestStdioCaseOrder(t *testing.T) {
 	for i := range cases {
 		cases[i] = input(fmt.Sprintf("%d\n", i))
 	}
-	for _, level := range []string{"medium", "high"} {
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			res := mustExecute(t, defaultServer, stdioRequest("print(int(input()) * 2)", level,
 				map[string]any{"time": map[string]any{"cpu": 15}}, cases...))
@@ -491,7 +517,7 @@ func TestStdioMediumBatchLimit(t *testing.T) {
 
 func TestUnit(t *testing.T) {
 	submission := "def add(a, b):\n    return a + b\n"
-	for _, level := range []string{"low", "medium", "high"} {
+	for _, level := range []string{"low", "medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			if level == "low" && !lowAvailable {
 				t.Skip("pytest-json-report not available inside the sandbox")
@@ -846,7 +872,7 @@ func scientificCase(name, program string) map[string]any {
 
 func TestScientificStdio(t *testing.T) {
 	requireScientific(t)
-	for _, level := range []string{"medium", "high"} {
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			t.Parallel()
 			// One set per program, all in one request. The submission runs
@@ -886,7 +912,7 @@ def normalize(v):
 def relu(t):
     return torch.clamp(t, min=0)
 `
-	for _, level := range []string{"low", "medium", "high"} {
+	for _, level := range []string{"low", "medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			if level == "low" && !lowAvailable {
 				t.Skip("pytest-json-report not available inside the sandbox")
@@ -991,7 +1017,8 @@ func TestScientificPreimportStdio(t *testing.T) {
 }
 
 // Medium batches and low unit sets pre-import the allowed packages that the
-// submission (or, for unit sets, a test script) imports; high isolation doesn't.
+// submission (or, for unit sets, a test script) imports. high isolation
+// inherits them from the fork server, if it's ready; extra_high never has them.
 func TestScientificPreimport(t *testing.T) {
 	requireScientific(t)
 	// Checks whether torch was already imported before its import statement.
@@ -1007,23 +1034,27 @@ import sys
 preloaded = "pandas" in sys.modules
 import pandas as pd
 assert int(pd.Series([submission.x, 2]).sum()) == 3
-assert preloaded == (submission.level != "high")
+assert preloaded == submission.preloaded
 `
 	setLimit := map[string]any{"time": map[string]any{"cpu": 15}}
-	for _, level := range []string{"medium", "high"} {
+	forkServers := forkServersReady(t, defaultServer)
+	preloaded := func(level string) bool {
+		return level == "medium" || level == "high" && forkServers
+	}
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {
 			t.Parallel()
 			t.Run("stdio", func(t *testing.T) {
 				res := mustExecute(t, defaultServer, stdioRequest(stdioSubmission, level, setLimit, withLimit(input(""), torchLimit)))
 				r := res.StdioSets[0][0]
 				expectStatus(t, r, "OK")
-				want := fmt.Sprintf("%s 3\n", map[string]string{"medium": "True", "high": "False"}[level])
+				want := fmt.Sprintf("%s 3\n", pyBool(preloaded(level)))
 				if r.Status == "OK" && r.Output != want {
 					t.Errorf("output = %q, want %q", r.Output, want)
 				}
 			})
 			t.Run("unit", func(t *testing.T) {
-				submission := fmt.Sprintf("x = 1\nlevel = %q\n", level)
+				submission := fmt.Sprintf("x = 1\npreloaded = %s\n", pyBool(preloaded(level)))
 				res := mustExecute(t, defaultServer, unitRequest(submission, level, setLimit, script(unitScript)))
 				expectStatus(t, res.UnitSets[0][0], "OK")
 				expectPassed(t, res.UnitSets[0][0], true)
@@ -1035,7 +1066,7 @@ assert preloaded == (submission.level != "high")
 			t.Skip("pytest-json-report is not available inside the sandbox")
 		}
 		t.Parallel()
-		res := mustExecute(t, defaultServer, unitRequest("x = 1\nlevel = \"low\"\n", "low", setLimit, script(unitScript)))
+		res := mustExecute(t, defaultServer, unitRequest("x = 1\npreloaded = True\n", "low", setLimit, script(unitScript)))
 		expectStatus(t, res.UnitSets[0][0], "OK")
 		expectPassed(t, res.UnitSets[0][0], true)
 	})
@@ -1049,7 +1080,7 @@ func TestScientificMemoryLimit(t *testing.T) {
 		"numpy": "import numpy as np\nnp.ones(512 * 1024 * 1024)", // 4 GiB
 		"torch": "import torch\ntorch.ones(512 * 1024 * 1024)",    // 2 GiB
 	}
-	for _, level := range []string{"medium", "high"} {
+	for _, level := range []string{"medium", "high", "extra_high"} {
 		for name, program := range programs {
 			t.Run(level+"/"+name, func(t *testing.T) {
 				t.Parallel()

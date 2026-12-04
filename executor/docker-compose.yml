@@ -14,6 +14,11 @@ services:
     build: .
     image: nextgen-ai-executor:dev
     platform: linux/amd64 # the only platform this image is built and tested for
+    # Run a minimal init as PID 1 that reaps orphaned processes. If a fork
+    # server dies while running jobs, its jobs are re-parented to PID 1, and
+    # the executor doesn't reap processes it didn't start: a job left as a
+    # zombie keeps isolate from finishing its run until isolate times out.
+    init: true
     ports:
       - "127.0.0.1:6173:6173"
     environment:
@@ -23,6 +28,9 @@ services:
       # "mount" (read-only bind mounts, checked at startup) or "copy". See the
       # README's "Input file modes".
       INPUT_FILE_MODE: ${EXECUTOR_INPUT_FILE_MODE:-mount}
+      # "on" or "off": fork programs from pre-started Python processes (see
+      # docs/FORK_SERVER.md).
+      PYTHON_FORK_SERVER: ${EXECUTOR_FORK_SERVER:-on}
 
     # The input file cache (FILE_CACHE_PATH, default
     # /var/cache/nextgen-ai-executor/files). A named volume, so uploaded files

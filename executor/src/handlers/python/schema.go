@@ -43,7 +43,8 @@ type ExecStdioCase struct {
 }
 
 type ExecStdioSet struct {
-	// "medium": cases run in batches inside one sandbox; "high": one sandbox per case.
+	// "medium": cases run in batches inside one sandbox; "high": one sandbox per
+	// case; "extra_high": one sandbox and a new interpreter per case.
 	IsolationLevel string          `zog:"isolation_level"`
 	Limit          ExecLimit       `zog:"limit"`
 	Files          []ExecFile      `zog:"files"` // given to every case
@@ -58,7 +59,8 @@ type ExecUnitCase struct {
 
 type ExecUnitSet struct {
 	// "low": one pytest run for the whole set; "medium": batches inside one
-	// sandbox; "high": one sandbox per case.
+	// sandbox; "high": one sandbox per case; "extra_high": one sandbox and a
+	// new interpreter per case.
 	IsolationLevel string         `zog:"isolation_level"`
 	Limit          ExecLimit      `zog:"limit"`
 	Files          []ExecFile     `zog:"files"` // given to every case
@@ -240,7 +242,7 @@ func casesSchema(caseSchema *zog.StructSchema) *zog.SliceSchema {
 }
 
 var execStdioSetSchema = zog.Struct(zog.Shape{
-	"isolationLevel": zog.String().Default("medium").OneOf([]string{"medium", "high"}, zog.Message("invalid isolation level")),
+	"isolationLevel": zog.String().Default("medium").OneOf([]string{"medium", "high", "extra_high"}, zog.Message("invalid isolation level")),
 	"limit":          limitSchema("stdio set", Config.Limit.Stdio.Default.Batch, Config.Limit.Stdio.Max.Batch, true),
 	"files":          filesSchema(),
 	"cases": casesSchema(zog.Struct(zog.Shape{
@@ -251,7 +253,7 @@ var execStdioSetSchema = zog.Struct(zog.Shape{
 })
 
 var execUnitSetSchema = zog.Struct(zog.Shape{
-	"isolationLevel": zog.String().Default("low").OneOf([]string{"low", "medium", "high"}, zog.Message("invalid isolation level")),
+	"isolationLevel": zog.String().Default("low").OneOf([]string{"low", "medium", "high", "extra_high"}, zog.Message("invalid isolation level")),
 	"limit":          limitSchema("unit set", Config.Limit.Unit.Default.Batch, Config.Limit.Unit.Max.Batch, true),
 	"files":          filesSchema(),
 	"cases": casesSchema(zog.Struct(zog.Shape{

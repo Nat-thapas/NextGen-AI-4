@@ -21,6 +21,11 @@ RUN go mod download
 COPY src ./src
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/executor ./src
 
+# The fork servers' anchor (see docs/FORK_SERVER.md): a static binary, run
+# inside the sandbox, so it must not depend on the box's libraries.
+COPY helpers/anchor/anchor.c ./anchor.c
+RUN gcc -static -O2 -Wall -Wextra -Werror -o /out/anchor anchor.c
+
 # ---------------------------------------------------------------------------
 # Runtime image
 FROM debian:trixie-slim
@@ -67,6 +72,8 @@ RUN MPLCONFIGDIR=/opt/executor/matplotlib-cache python3 -c "import matplotlib.py
 
 COPY helpers ./helpers
 COPY --from=build /out/executor ./executor
+# Under /usr, which isolate makes visible (read-only) inside the sandbox.
+COPY --from=build /out/anchor /usr/local/libexec/nextgen-executor/anchor
 
 ENV HOST=0.0.0.0 \
     PORT=6173 \

@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	"nextgen-ai-executor/executor/src/filecache"
+	"nextgen-ai-executor/executor/src/forkserver"
 	"nextgen-ai-executor/executor/src/handlers/files"
 	"nextgen-ai-executor/executor/src/handlers/python"
 	"nextgen-ai-executor/executor/src/sandbox"
@@ -30,6 +31,13 @@ func main() {
 		log.Fatalf("input file check failed: %v\n", err)
 	}
 	logger.Logger.Info("input files", "mode", python.Config.InputFileMode)
+
+	// Stopped (with the processes) when main returns.
+	forkServerCtx, stopForkServers := context.WithCancel(context.Background())
+	defer stopForkServers()
+	if err := python.StartForkServers(forkServerCtx); err != nil {
+		log.Fatalf("failed to start fork servers: %v\n", err)
+	}
 
 	// signalCtx is cancelled on SIGINT/SIGTERM and starts a graceful shutdown:
 	// stop accepting connections and wait up to SHUTDOWN_TIMEOUT for in-flight
@@ -50,7 +58,7 @@ func main() {
 	})
 
 	app.Get("/health", func(c fiber.Ctx) error {
-		return c.JSON(fiber.Map{"status": "ok"})
+		return c.JSON(fiber.Map{"status": "ok", "fork_servers": forkserver.States()})
 	})
 
 	pythonHandler := python.NewHandler(baseCtx)
@@ -82,6 +90,7 @@ func main() {
 	// Abort anything still running and wait for its sandboxes to be cleaned up.
 	cancelBase()
 	pythonHandler.Wait()
+	stopForkServers()
 
 	if err != nil && signalCtx.Err() == nil {
 		log.Fatalf("server stopped with error: %v\n", err)

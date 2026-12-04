@@ -156,9 +156,10 @@ func (e *execution) schedule(ctx context.Context, g *errgroup.Group) {
 			for start, end := range batches(len(set.Cases)) {
 				g.Go(func() error { return e.runStdioBatch(ctx, setIdx, set, start, end) })
 			}
-		case "high":
+		case "high", "extra_high":
+			forkServer := set.IsolationLevel == "high"
 			for caseIdx := range set.Cases {
-				g.Go(func() error { return e.runStdioCase(ctx, setIdx, caseIdx, set, set.Cases[caseIdx]) })
+				g.Go(func() error { return e.runStdioCase(ctx, setIdx, caseIdx, set, set.Cases[caseIdx], forkServer) })
 			}
 		}
 	}
@@ -174,9 +175,10 @@ func (e *execution) schedule(ctx context.Context, g *errgroup.Group) {
 			for start, end := range batches(len(set.Cases)) {
 				g.Go(func() error { return e.runUnitBatch(ctx, setIdx, set, start, end) })
 			}
-		case "high":
+		case "high", "extra_high":
+			forkServer := set.IsolationLevel == "high"
 			for caseIdx := range set.Cases {
-				g.Go(func() error { return e.runUnitCase(ctx, setIdx, caseIdx, set, set.Cases[caseIdx]) })
+				g.Go(func() error { return e.runUnitCase(ctx, setIdx, caseIdx, set, set.Cases[caseIdx], forkServer) })
 			}
 		}
 	}

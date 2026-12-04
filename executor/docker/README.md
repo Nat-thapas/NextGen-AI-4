@@ -29,9 +29,9 @@ curl http://127.0.0.1:6173/health
 EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 ```
 
-For production, copy the security settings, the [tmpfs mounts](#tmpfs-mounts)
-and the [file cache volume](#file-cache-volume) below into your own compose
-file.
+For production, copy the security settings, the [tmpfs mounts](#tmpfs-mounts),
+the [file cache volume](#file-cache-volume) and `init: true` (see
+[Other settings](#other-settings)) below into your own compose file.
 
 ---
 
@@ -134,6 +134,16 @@ isolate fails with a mount error after an isolate or Docker upgrade, check
   isolate doesn't need setuid.
 - `stop_grace_period` longer than `SHUTDOWN_TIMEOUT`, so in-flight requests can
   finish (or be aborted and cleaned up) before Docker kills the container.
+- `init: true`: Docker's minimal init runs as PID 1 and reaps orphaned
+  processes. If a [fork server](../docs/FORK_SERVER.md) dies while it runs
+  jobs, the jobs are re-parented to PID 1. Without an init, PID 1 is the
+  executor, which doesn't reap processes it didn't start, and each such job
+  stays a zombie that keeps isolate from finishing its run until isolate's
+  timeout.
+- The fork servers need nothing beyond the settings above: `CAP_SYS_ADMIN`
+  (for `setns`) and `CAP_SYS_CHROOT` are already there for isolate, the
+  seccomp profile allows `setns`, `chroot`, `pidfd_open` and `close_range`,
+  and AppArmor doesn't mediate `setns`.
 
 ---
 

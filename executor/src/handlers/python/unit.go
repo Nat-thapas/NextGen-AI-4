@@ -69,6 +69,17 @@ func (e *execution) unitTestFiles(tests []unitTest) (map[string]sandbox.ExecFile
 
 func testName(i int) string { return fmt.Sprintf("test_%d", i) }
 
+// unitSources returns the code of a unit set's cases: the submission and the
+// test scripts.
+func unitSources(submission string, cases []ExecUnitCase) []string {
+	sources := make([]string, 0, len(cases)+1)
+	sources = append(sources, submission)
+	for _, c := range cases {
+		sources = append(sources, c.Script)
+	}
+	return sources
+}
+
 // runUnitSet runs all tests of a unit set in a single pytest process
 // (low isolation), after pre-importing the heavy packages the code imports.
 // Only the set-level limit applies.
@@ -118,16 +129,14 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 	}
 	inputs.apply(&options)
 
-	res, err := sandbox.Execute(ctx,
-		[]string{
-			e.pythonPath, "-IBu", "runner.py", "pytest",
-			"-p", "no:cacheprovider",
-			"--json-report", "--json-report-file=report.json",
-			"--json-report-omit", "collectors", "log", "traceback", "streams", "warnings", "keywords",
-			"submission_test.py",
-		},
-		options,
-	)
+	argv := []string{
+		"runner.py", "pytest",
+		"-p", "no:cacheprovider",
+		"--json-report", "--json-report-file=report.json",
+		"--json-report-omit", "collectors", "log", "traceback", "streams", "warnings", "keywords",
+		"submission_test.py",
+	}
+	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, argv, unitSources(e.data.Submission, set.Cases)...), options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return err
@@ -221,7 +230,7 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 		return nil
 	}
 
-	outcomes, err := e.runBatch(ctx, "unit", set.Limit, cases, files, paths, inputs)
+	outcomes, err := e.runBatch(ctx, "unit", set.Limit, cases, files, paths, inputs, unitSources(e.data.Submission, set.Cases[start:end])...)
 	if err != nil {
 		return err
 	}
@@ -241,8 +250,9 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 	return nil
 }
 
-// runUnitCase runs one unit test in its own sandbox (high isolation).
-func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, set ExecUnitSet, c ExecUnitCase) error {
+// runUnitCase runs one unit test in its own sandbox (high and extra_high
+// isolation), with a fork server if forkServer is set and one is ready.
+func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, set ExecUnitSet, c ExecUnitCase, forkServer bool) error {
 	limit := withAutoWall(c.Limit)
 
 	const marker = "__passed__"
@@ -274,15 +284,17 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, se
 	inputs.add("", mergeFiles(set.Files, c.Files))
 	inputs.apply(&options)
 
-	res, err := sandbox.Execute(ctx,
-		[]string{e.pythonPath, "-IBu", "-m", "pytest", "-p", "no:cacheprovider", "submission_test.py"},
-		options,
-	)
+	argv := []string{"-m", "pytest", "-p", "no:cacheprovider", "submission_test.py"}
+	command := append([]string{e.pythonPath, "-IBu"}, argv...)
+	if forkServer {
+		command = e.pythonCommand(&options, argv, e.data.Submission, c.Script)
+	}
+	res, err := sandbox.Execute(ctx, command, options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return err
 		}
-		logger.Logger.Error("handlers/python/unit: sandbox failed", "isolationLevel", "high", "error", err)
+		logger.Logger.Error("handlers/python/unit: sandbox failed", "isolationLevel", set.IsolationLevel, "error", err)
 		e.result.UnitSets[setIdx][caseIdx] = ExecResultTest{Status: StatusIE}
 		return nil
 	}

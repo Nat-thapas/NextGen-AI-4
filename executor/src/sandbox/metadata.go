@@ -35,9 +35,13 @@ func ParseMetadata(metadataPath string) (ExecResultMeta, error) {
 		return ExecResultMeta{}, fmt.Errorf("failed to read metadata file. error: %w", err)
 	}
 
+	return parseMetadata(string(content)), nil
+}
+
+func parseMetadata(content string) ExecResultMeta {
 	metadata := ExecResultMeta{}
 
-	for line := range strings.SplitSeq(string(content), "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		key, value, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
@@ -82,5 +86,5 @@ func ParseMetadata(metadataPath string) (ExecResultMeta, error) {
 		}
 	}
 
-	return metadata, nil
+	return metadata
 }

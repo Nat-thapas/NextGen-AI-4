@@ -1,0 +1,561 @@
+"""Fork server ("zygote"): runs programs in isolate sandboxes without starting Python.
+
+This script runs **outside** the sandbox, as root, started by the executor
+(src/forkserver). It imports a set of packages once, then serves jobs by
+forking a process that joins an isolate sandbox and runs the job's program
+there. The job inherits the imported packages, so it doesn't pay for importing
+them again (torch: ~1 s of CPU time). See docs/FORK_SERVER.md for the whole
+mechanism and its security properties.
+
+Processes:
+
+- The **zygote** (this script's main process) imports the packages, freezes
+  the garbage collector, opens the listening socket and forks the workers. It
+  then only restarts workers that die, and reaps the jobs they leave behind.
+  It never runs a job, so it stays in the same state for its whole life.
+- Each **worker** accepts one connection at a time from the executor. A
+  connection carries one job (JSON) plus the file descriptors of a sandbox
+  (sent by the anchor, a tiny process isolate runs in the box). The worker
+  points its pid namespace for children at the sandbox's, forks the **job**,
+  and resets it. It then enforces the job's time limits and sends back
+  isolate-style metadata.
+- The **job** joins the sandbox's other namespaces, chroots into it, switches
+  to the sandbox user, applies the job's limits and runs the program
+  (``python -IBu <argv>`` without starting a new interpreter).
+
+Only the standard library is imported at module level: everything else is
+imported by ``preimport`` and must not start threads (forking a process with
+threads can deadlock the children). The zygote refuses to serve if it has more
+than one thread after importing.
+"""
+
+import argparse
+import atexit
+import builtins
+import ctypes
+import gc
+import importlib
+import importlib.machinery
+import json
+import os
+import resource
+import runpy
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+import traceback
+import types
+import typing
+
+# Packages to import, by fork server kind. A "light" zygote serves code that
+# doesn't import any heavy package; forking it is ~10x cheaper. Keep the
+# top-level names of "heavy" in sync with heavyPackages in
+# src/handlers/python/forkserver.go, which routes code between the two.
+LIGHT_PACKAGES = [
+    "pytest",
+    "_pytest.assertion.rewrite",
+    "pytest_jsonreport.plugin",
+    "ast",
+    "json",
+    "linecache",
+    "selectors",
+]
+HEAVY_PACKAGES = [
+    *LIGHT_PACKAGES,
+    "numpy",
+    "pandas",
+    "scipy",
+    "scipy.integrate",
+    "scipy.interpolate",
+    "scipy.linalg",
+    "scipy.optimize",
+    "scipy.signal",
+    "scipy.sparse",
+    "scipy.special",
+    "scipy.stats",
+    "sklearn",
+    "sklearn.cluster",
+    "sklearn.datasets",
+    "sklearn.decomposition",
+    "sklearn.ensemble",
+    "sklearn.linear_model",
+    "sklearn.metrics",
+    "sklearn.model_selection",
+    "sklearn.neighbors",
+    "sklearn.pipeline",
+    "sklearn.preprocessing",
+    "sklearn.svm",
+    "sklearn.tree",
+    "cv2",
+    "matplotlib",
+    "matplotlib.pyplot",
+    "torch",
+    "torch.nn",
+    "torch.nn.functional",
+    "torch.optim",
+    "torch.utils.data",
+    "torchvision",
+    "torchvision.datasets",
+    "torchvision.models",
+    "torchvision.transforms",
+    "torchvision.transforms.v2",
+]
+PACKAGES = {"light": LIGHT_PACKAGES, "heavy": HEAVY_PACKAGES}
+
+# The file descriptors sent with each job, in this order. The anchor opens the
+# namespaces and the root directory of its sandbox, and passes its own stdout
+# and stderr (isolate's output pipe) for jobs whose output isn't a file.
+FD_NAMES = ("ipc", "uts", "net", "pid", "mnt", "root", "stdout", "stderr")
+FD = {name: i for i, name in enumerate(FD_NAMES)}
+# Namespaces isolate always creates for a sandbox (it shares the UTS namespace).
+# A job's namespaces must differ from the worker's for these, so that a job is
+# never run outside a sandbox.
+REQUIRED_NAMESPACES = ("ipc", "net", "pid", "mnt")
+
+MAX_JOB_SIZE = 1 << 20  # bytes of JSON
+POLL_INTERVAL = 0.01  # seconds, first time-limit check; then doubles up to the max
+MAX_POLL_INTERVAL = 0.1
+CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+# The job exits with this status if it fails to set itself up, before running
+# any user code. It also reports why on its status pipe, which is what the
+# worker actually checks; the status alone could come from the program.
+SETUP_ERROR_STATUS = 125
+
+PR_SET_PDEATHSIG = 1
+PR_SET_DUMPABLE = 4
+PR_SET_CHILD_SUBREAPER = 36
+PR_SET_NO_NEW_PRIVS = 38
+KEYCTL_JOIN_SESSION_KEYRING = 1
+SYS_KEYCTL = 250  # x86_64
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+class Limit(typing.TypedDict):
+    cpu: float  # seconds, < 0 = none
+    wall: float  # seconds
+    memory: int  # bytes, < 0 = none (address space)
+    processes: int  # < 0 = none
+    open_files: int  # < 0 = isolate's default (1024)
+    output_size: int  # bytes, < 0 = none
+
+
+class Job(typing.TypedDict):
+    argv: list[str]  # python arguments after -IBu: [script, ...], ["-m", module, ...] or ["-c", code, ...]
+    env: dict[str, str]
+    cwd: str
+    stdin: str  # file in the sandbox, "" = /dev/null
+    stdout: str  # file in the sandbox for stdout and stderr, "" = the anchor's stdout and stderr
+    uid: int
+    gid: int
+    limit: Limit
+
+
+def log(message: str) -> None:
+    print(f"fork_server[{os.getpid()}]: {message}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Zygote
+
+
+def preimport(names: list[str]) -> list[str]:
+    """Import the packages, best-effort. Returns the ones that failed."""
+    failed = []
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except BaseException as exc:  # noqa: BLE001  # missing packages are fine: jobs import them again and report it
+            failed.append(f"{name}: {type(exc).__name__}: {exc}")
+    return failed
+
+
+def thread_count() -> int:
+    return len(os.listdir("/proc/self/task"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--kind", choices=sorted(PACKAGES), required=True)
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--workers", type=int, required=True)
+    args = parser.parse_args()
+
+    # Die with the executor (the executor also stops the zygote on shutdown).
+    libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    # Adopt the jobs of workers that die, so they're reaped (below). A job
+    # left as a zombie would keep its sandbox's pid namespace alive, and
+    # isolate from finishing the run, until isolate's own timeout.
+    libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+
+    start = time.monotonic()
+    failed = preimport(PACKAGES[args.kind])
+    # Buffered output would be written again by every forked process.
+    sys.stdout.flush()
+    sys.stderr.flush()
+
+    threads = thread_count()
+    if threads != 1:
+        log(f"refusing to serve: {threads} threads after importing (forking would be unsafe)")
+        sys.exit(1)
+
+    # Move everything allocated so far out of the garbage collector's reach,
+    # so that collections in jobs don't walk (and copy) the inherited objects.
+    gc.collect()
+    gc.freeze()
+
+    if os.path.exists(args.socket):
+        os.unlink(args.socket)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(args.socket)
+    os.chmod(args.socket, 0o600)
+    listener.listen(128)
+
+    own_pid_ns = os.open("/proc/self/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
+
+    workers: set[int] = set()
+
+    def spawn() -> None:
+        pid = os.fork()
+        if pid == 0:
+            worker(listener, own_pid_ns, os.getppid())
+        workers.add(pid)
+
+    for _ in range(args.workers):
+        spawn()
+
+    with open("/proc/self/status", "r", encoding="ascii") as f:
+        vm_size = next((int(line.split()[1]) * 1024 for line in f if line.startswith("VmSize:")), 0)
+    print(
+        json.dumps({"ready": True, "seconds": round(time.monotonic() - start, 3), "vm_size": vm_size, "failed_imports": failed}),
+        flush=True,
+    )
+
+    # Restart workers that die. A worker only exits on an unexpected error
+    # (or when killed); a short pause keeps a crashing worker from spinning.
+    # Other children are jobs whose worker died: just reap them.
+    while True:
+        pid, status = os.wait()
+        if pid in workers:
+            workers.discard(pid)
+            log(f"worker {pid} exited (status {status}), restarting it")
+            time.sleep(0.1)
+            spawn()
+
+
+# ---------------------------------------------------------------------------
+# Worker
+
+
+def worker(listener: socket.socket, own_pid_ns: int, zygote_pid: int) -> typing.NoReturn:
+    try:
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() != zygote_pid:  # the zygote died before prctl
+            os._exit(1)
+        while True:
+            conn, _ = listener.accept()
+            with conn:
+                try:
+                    response = serve(conn, listener, own_pid_ns)
+                except Exception as exc:  # noqa: BLE001  # report it to the executor, then serve the next job
+                    log(f"job failed before it started: {traceback.format_exc()}")
+                    response = {"started": False, "error": f"{type(exc).__name__}: {exc}"}
+                try:
+                    conn.send(json.dumps(response).encode())
+                except OSError:
+                    pass  # the executor gave up on the job
+    except BaseException:  # noqa: BLE001
+        log(f"worker crashed: {traceback.format_exc()}")
+    os._exit(1)
+
+
+def same_object(fd: int, path: str) -> bool:
+    a, b = os.fstat(fd), os.stat(path)
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def serve(conn: socket.socket, listener: socket.socket, own_pid_ns: int) -> dict:
+    """Run one job. Returns the response for the executor."""
+    message, fds, _, _ = socket.recv_fds(conn, MAX_JOB_SIZE, len(FD_NAMES))
+    try:
+        if len(fds) != len(FD_NAMES):
+            raise ValueError(f"expected {len(FD_NAMES)} file descriptors, got {len(fds)}")
+        job: Job = json.loads(message)
+        if job["uid"] <= 0 or job["gid"] <= 0 or job["uid"] == os.getuid():
+            raise ValueError(f"refusing to run a job as uid {job['uid']}, gid {job['gid']}")
+        for name in REQUIRED_NAMESPACES:
+            if same_object(fds[FD[name]], f"/proc/self/ns/{name}"):
+                raise ValueError(f"the job's {name} namespace is the fork server's own")
+        if same_object(fds[FD["root"]], "/"):
+            raise ValueError("the job's root directory is the fork server's own")
+
+        status_r, status_w = os.pipe2(os.O_CLOEXEC)
+        fds.extend((status_r, status_w))  # closed below on errors before the fork
+        # Children of this process are created in the sandbox's pid namespace
+        # until the reset below. (This process itself stays where it is.)
+        os.setns(fds[FD["pid"]], os.CLONE_NEWPID)
+        try:
+            pid = os.fork()
+        except BaseException:
+            os.setns(own_pid_ns, os.CLONE_NEWPID)
+            raise
+        if pid == 0:
+            # Never reset the pid namespace here: the job's own children must
+            # be created in the sandbox's.
+            run_job(job, fds, status_w)
+        os.setns(own_pid_ns, os.CLONE_NEWPID)
+        fds.remove(status_r)  # kept: the job's setup report
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+    with os.fdopen(status_r, "rb") as status_pipe:
+        return {"started": True, "metadata": supervise(pid, job["limit"], status_pipe, conn)}
+
+
+def proc_cpu_time(pid: int) -> float:
+    """CPU time (user + system) of a running or zombie process, in seconds."""
+    with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+        raw = f.read()
+    fields = raw[raw.rindex(")") + 2 :].split()  # see batch_runner.get_proc_time
+    return (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
+
+
+def supervise(pid: int, limit: Limit, status_pipe: typing.BinaryIO, conn: socket.socket) -> str:
+    """Wait for the job, enforcing its time limits. Returns isolate-style metadata."""
+    start = time.monotonic()
+    pidfd = os.pidfd_open(pid)
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    poller.register(conn, select.POLLIN)  # readable = closed: the executor gave up
+    interval = POLL_INTERVAL
+    killed = ""  # why it was killed by a limit
+    try:
+        while True:
+            events = dict(poller.poll(interval * 1000))
+            if pidfd in events:
+                break
+            if conn.fileno() in events:
+                os.kill(pid, signal.SIGKILL)
+                break
+            interval = min(interval * 2, MAX_POLL_INTERVAL)
+            try:
+                cpu = proc_cpu_time(pid)
+            except (OSError, ValueError, IndexError):
+                cpu = 0.0  # couldn't read it; the wall-time check still applies
+            if limit["cpu"] >= 0 and cpu > limit["cpu"]:
+                killed = "Time limit exceeded"
+            elif time.monotonic() - start > limit["wall"]:
+                killed = "Time limit exceeded (wall clock)"
+            if killed:
+                os.kill(pid, signal.SIGKILL)
+                break
+    finally:
+        _, status, usage = os.wait4(pid, 0)
+        os.close(pidfd)
+    wall = time.monotonic() - start
+    setup = status_pipe.read()
+
+    cpu = usage.ru_utime + usage.ru_stime
+    lines = [
+        f"time:{cpu:.3f}",
+        f"time-wall:{wall:.3f}",
+        f"max-rss:{usage.ru_maxrss}",
+        f"csw-voluntary:{usage.ru_nvcsw}",
+        f"csw-forced:{usage.ru_nivcsw}",
+    ]
+    if setup != b"ok":
+        log(f"job setup failed: {setup.decode(errors='replace') or 'no report'}")
+        lines += ["status:XX", "message:Failed to set up the job"]
+        return "\n".join(lines) + "\n"
+
+    signum = os.WTERMSIG(status) if os.WIFSIGNALED(status) else 0
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 0
+    lines.append(f"exitsig:{signum}" if signum else f"exitcode:{code}")
+    if not killed and limit["cpu"] >= 0 and cpu > limit["cpu"]:
+        killed = "Time limit exceeded"  # as isolate: over the limit, even if it then finished
+    if killed:
+        lines += ["killed:1", "status:TO", f"message:{killed}"]
+    elif signum:
+        lines += ["status:SG", f"message:Caught fatal signal {signum}"]
+    elif code:
+        lines += ["status:RE", f"message:Exited with error status {code}"]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Job (runs in the forked process)
+
+
+def set_rlimit(which: int, value: int) -> None:
+    resource.setrlimit(which, (value, value))
+
+
+def apply_limits(limit: Limit) -> None:
+    """The rlimits isolate would set for the same limits (isolate without --cg).
+
+    Run as the sandbox user, after closing the inherited file descriptors
+    (some may be above the open files limit). Lowering limits needs no
+    privileges; the stack limit, the only one raised, is set before.
+    """
+    unlimited = resource.RLIM_INFINITY
+    set_rlimit(resource.RLIMIT_CORE, 0)
+    set_rlimit(resource.RLIMIT_MEMLOCK, 0)
+    set_rlimit(resource.RLIMIT_AS, limit["memory"] if limit["memory"] >= 0 else unlimited)
+    set_rlimit(resource.RLIMIT_FSIZE, limit["output_size"] if limit["output_size"] >= 0 else unlimited)
+    set_rlimit(resource.RLIMIT_NOFILE, limit["open_files"] if limit["open_files"] >= 0 else 1024)
+    # RLIMIT_NPROC counts every process of the sandbox user, and the anchor
+    # is one of them, so allow one more.
+    set_rlimit(resource.RLIMIT_NPROC, limit["processes"] + 1 if limit["processes"] >= 0 else unlimited)
+
+
+def join_new_session_keyring() -> None:
+    """Don't keep the fork server's session keyring (the executor's seccomp
+    profile blocks keyctl anyway, so this usually fails with EPERM)."""
+    libc.syscall(SYS_KEYCTL, KEYCTL_JOIN_SESSION_KEYRING, None)
+
+
+def drop_privileges(uid: int, gid: int) -> None:
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    if os.getresuid() != (uid, uid, uid) or os.getresgid() != (gid, gid, gid) or os.getgroups():
+        raise RuntimeError("failed to switch to the sandbox user")
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
+    # Switching from root clears the capabilities; check anyway.
+    with open("/proc/self/status", "r", encoding="ascii") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            if key in ("CapPrm", "CapEff", "CapAmb") and int(value, 16) != 0:
+                raise RuntimeError(f"{key} is not empty after switching users")
+
+
+def redirect_stdio(job: Job, fds: list[int]) -> None:
+    stdin = os.open(job["stdin"] or "/dev/null", os.O_RDONLY)
+    os.dup2(stdin, 0)
+    os.close(stdin)
+    if job["stdout"]:
+        stdout = os.open(job["stdout"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.dup2(stdout, 1)
+        os.dup2(stdout, 2)
+        os.close(stdout)
+    else:
+        os.dup2(fds[FD["stdout"]], 1)
+        os.dup2(fds[FD["stderr"]], 2)
+
+
+def run_job(job: Job, fds: list[int], status_w: int) -> typing.NoReturn:
+    try:
+        for name in ("ipc", "uts", "net", "mnt"):  # pid: already in it (forked into it)
+            os.setns(fds[FD[name]], 0)
+        os.fchdir(fds[FD["root"]])
+        os.chroot(".")
+        set_rlimit(resource.RLIMIT_STACK, resource.RLIM_INFINITY)  # raising a hard limit needs root
+        join_new_session_keyring()
+        drop_privileges(job["uid"], job["gid"])
+        os.chdir(job["cwd"])  # as the sandbox user, like everything below
+        redirect_stdio(job, fds)
+
+        env = dict(job["env"])
+        env.setdefault("LIBC_FATAL_STDERR_", "1")  # isolate sets it
+        if "LC_CTYPE" in os.environ:  # Python's locale coercion, as in a new interpreter
+            env.setdefault("LC_CTYPE", os.environ["LC_CTYPE"])
+        os.environ.clear()
+        os.environ.update(env)
+
+        # Some pre-imported packages load numpy.random, which seeds numpy's
+        # global random state; every job would get the same sequence.
+        # (Python's random module reseeds itself after fork.)
+        np_random = sys.modules.get("numpy.random")
+        if np_random is not None:
+            np_random.seed()
+
+        os.write(status_w, b"ok")
+        # Close everything else: the job's sandbox fds, the status pipe, the
+        # worker's sockets. Only stdin, stdout and stderr remain. (/proc is
+        # the sandbox's, which shows this process: it's in the sandbox's pid
+        # namespace.)
+        os.closerange(3, max(int(fd) for fd in os.listdir("/proc/self/fd")) + 1)
+        apply_limits(job["limit"])
+    except BaseException as exc:  # noqa: BLE001  # nothing of the user's has run yet
+        try:
+            os.write(status_w, f"{type(exc).__name__}: {exc}".encode())
+        except BaseException:  # noqa: BLE001, S110
+            pass
+        os._exit(SETUP_ERROR_STATUS)
+
+    finish(run_program(job["argv"]))
+
+
+def exit_code(exc: SystemExit) -> int:
+    """The exit status Python gives an uncaught SystemExit."""
+    if exc.code is None:
+        return 0
+    if isinstance(exc.code, int):
+        return exc.code & 0xFF
+    print(exc.code, file=sys.stderr)
+    return 1
+
+
+def run_program(argv: list[str]) -> int:
+    """Run argv like `python -IBu <argv>` would. Returns the exit status."""
+    try:
+        if argv[0] == "-m":
+            sys.argv = ["-m", *argv[2:]]  # runpy replaces argv[0] with the module's path
+            runpy.run_module(argv[1], run_name="__main__", alter_sys=True)
+            return 0
+
+        if argv[0] == "-c":
+            sys.argv = ["-c", *argv[2:]]
+            filename, source = "<string>", argv[1].encode()
+        else:
+            sys.argv = list(argv)
+            filename = os.path.abspath(argv[0])
+            with open(filename, "rb") as f:
+                source = f.read()
+
+        module = types.ModuleType("__main__")
+        module.__builtins__ = builtins  # ty: ignore[unresolved-attribute]
+        if filename != "<string>":
+            module.__file__ = filename
+            module.__cached__ = None  # ty: ignore[unresolved-attribute]
+            module.__loader__ = importlib.machinery.SourceFileLoader("__main__", filename)
+        sys.modules["__main__"] = module
+        code = compile(source, filename, "exec")
+        exec(code, module.__dict__)  # noqa: S102  # running the program is the point
+    except SystemExit as exc:
+        return exit_code(exc)
+    except BaseException as exc:  # noqa: BLE001  # report it like the interpreter would
+        # Without this function's frame. (Python 3.13+'s excepthook prints
+        # exc.__traceback__, so set it on the exception too.)
+        tb = exc.__traceback__.tb_next if exc.__traceback__ else None
+        sys.excepthook(type(exc), exc.with_traceback(tb), tb)
+        return 1
+    return 0
+
+
+def finish(code: int) -> typing.NoReturn:
+    """Exit like the interpreter: wait for threads, run atexit handlers, flush."""
+    try:
+        threading._shutdown()  # noqa: SLF001  # ty: ignore[unresolved-attribute]  # what the interpreter calls at exit
+    except BaseException:  # noqa: BLE001, S110
+        pass
+    try:
+        atexit._run_exitfuncs()  # noqa: SLF001
+    except BaseException:  # noqa: BLE001, S110
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except BaseException:  # noqa: BLE001, S110
+            pass
+    os._exit(code)
+
+
+if __name__ == "__main__":
+    main()

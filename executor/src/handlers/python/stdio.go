@@ -8,8 +8,9 @@ import (
 	"nextgen-ai-executor/executor/src/utils/logger"
 )
 
-// runStdioCase runs one stdio case in its own sandbox (high isolation).
-func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, set ExecStdioSet, c ExecStdioCase) error {
+// runStdioCase runs one stdio case in its own sandbox (high and extra_high
+// isolation), with a fork server if forkServer is set and one is ready.
+func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, set ExecStdioSet, c ExecStdioCase, forkServer bool) error {
 	limit := withAutoWall(c.Limit)
 
 	options := sandbox.ExecOptions{
@@ -26,12 +27,17 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, s
 	inputs.add("", mergeFiles(set.Files, c.Files))
 	inputs.apply(&options)
 
-	res, err := sandbox.Execute(ctx, []string{e.pythonPath, "-IBu", "submission.py"}, options)
+	argv := []string{"submission.py"}
+	command := append([]string{e.pythonPath, "-IBu"}, argv...)
+	if forkServer {
+		command = e.pythonCommand(&options, argv, e.data.Submission)
+	}
+	res, err := sandbox.Execute(ctx, command, options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return err
 		}
-		logger.Logger.Error("handlers/python/stdio: sandbox failed", "isolationLevel", "high", "error", err)
+		logger.Logger.Error("handlers/python/stdio: sandbox failed", "isolationLevel", set.IsolationLevel, "error", err)
 		e.result.StdioSets[setIdx][caseIdx] = ExecResultOutput{Status: StatusIE}
 		return nil
 	}
@@ -60,7 +66,7 @@ func (e *execution) runStdioBatch(ctx context.Context, setIdx int, set ExecStdio
 		cases = append(cases, batchCase{Input: inputName, Cwd: caseDir(i), Limit: c.Limit})
 	}
 
-	outcomes, err := e.runBatch(ctx, "stdio", set.Limit, cases, files, nil, inputs)
+	outcomes, err := e.runBatch(ctx, "stdio", set.Limit, cases, files, nil, inputs, e.data.Submission)
 	if err != nil {
 		return err
 	}
