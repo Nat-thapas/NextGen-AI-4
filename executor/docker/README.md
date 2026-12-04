@@ -156,14 +156,14 @@ these in RAM instead of the container's overlay filesystem:
 ```yaml
 tmpfs:
   - /var/lib/isolate:mode=755,exec,size=${EXECUTOR_BOX_TMPFS_SIZE:-4G}
-  - /tmp:mode=1777,size=${EXECUTOR_TMP_TMPFS_SIZE:-4G}
+  - /tmp:mode=1777,size=${EXECUTOR_TMP_TMPFS_SIZE:-2G}
   - /run:mode=755,size=16M
 ```
 
 | Mount | Holds | Notes |
 |---|---|---|
-| `/var/lib/isolate` | isolate's box root: the submission, helper scripts, and everything a submission writes to `/box` or `/tmp` inside the sandbox. [Input files](../README.md#input-files) are bind-mounted from the file cache volume and take no space here, except with `INPUT_FILE_MODE=copy`. | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
-| `/tmp` | `TEMP_PATH` (`/tmp/nextgen-ai-executor`): isolate metadata files, pytest JSON reports, batch scratch files | Small files that are deleted after each request. |
+| `/var/lib/isolate` | isolate's box root: the submission, helper scripts, everything a submission writes to `/box` or `/tmp` inside the sandbox, and the per-case output files of a `medium` batch. [Input files](../README.md#input-files) are bind-mounted from the file cache volume and take no space here, except with `INPUT_FILE_MODE=copy`. | `mode=755` is **required**: isolate refuses a box root that non-root users can write to, and Docker's tmpfs default is `1777`. `exec` overrides Docker's default `noexec`, because the sandbox's `/box` and `/tmp` are bind mounts from here. |
+| `/tmp` | `TEMP_PATH` (`/tmp/nextgen-ai-executor`): isolate metadata files, `low` unit test JSON reports, `medium` batch case outputs copied out of the box | Deleted after each request. Everything here is a fixed output file copied out of a box, so its size is bounded by the limits (see below). |
 | `/run` | isolate's lock files (`/run/isolate/locks`) | They also disappear on container restart, so a crash can't leave stale locks behind. |
 
 On a local WSL2 test machine (24 threads, isolate 2.7), the change made
@@ -190,8 +190,16 @@ the tmpfs `size`. Keep the `size` caps:
   count: they are bind-mounted from the file cache volume. With
   `INPUT_FILE_MODE=copy` they do: every sandbox holds a copy of its files, so
   with large files and `high` isolation, e.g. 16 boxes × 200 MiB of files =
-  3.2 GiB. Change it with
-  `EXECUTOR_BOX_TMPFS_SIZE` and `EXECUTOR_TMP_TMPFS_SIZE` (e.g. `EXECUTOR_BOX_TMPFS_SIZE=512M`).
+  3.2 GiB.
+- A `medium` batch writes one output file per case (up to 64 cases), each up
+  to the case's `output_size`: 64 MiB per batch with the default 1 MiB, 1 GiB
+  with the maximum 16 MiB. They are held in the box until the batch ends, then
+  copied to `/tmp`, so they briefly take space in both.
+- `/tmp` holds only those copies and small files, so its default (2 GiB) is
+  half the box root's. Sandboxed programs can't write to it directly. If you
+  scale the caps, keep the box root the larger of the two. Change them with
+  `EXECUTOR_BOX_TMPFS_SIZE` and `EXECUTOR_TMP_TMPFS_SIZE` (e.g.
+  `EXECUTOR_BOX_TMPFS_SIZE=512M`).
 - tmpfs only uses memory for files that exist. The box is deleted after each
   run, so the space is freed straight away.
 - If the box root fills up, the run that filled it and any runs writing at the

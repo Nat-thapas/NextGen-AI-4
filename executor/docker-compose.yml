@@ -61,18 +61,21 @@ services:
 
     # Keep the directories written on every execution in RAM instead of the
     # container's overlay filesystem:
-    # - /var/lib/isolate: isolate's box root (box files including copies of
-    #   the input files, the sandbox's /box and /tmp). isolate refuses a box root writable by non-root users, so the
-    #   mode must be 755 (Docker's default is 1777). It needs "exec" because
-    #   Docker's tmpfs default is noexec.
-    # - /tmp: TEMP_PATH (isolate metadata, pytest reports, batch scratch files).
+    # - /var/lib/isolate: isolate's box root (the submission, the sandbox's
+    #   /box and /tmp, batch case outputs; input files only with
+    #   INPUT_FILE_MODE=copy). isolate refuses a box root writable by non-root
+    #   users, so the mode must be 755 (Docker's default is 1777). It needs
+    #   "exec" because Docker's tmpfs default is noexec.
+    # - /tmp: TEMP_PATH (isolate metadata, pytest reports, batch case outputs
+    #   copied out of the box). It holds less than the box root, so it gets a
+    #   smaller cap.
     # - /run: isolate's lock files (/run/isolate/locks).
     # Everything a submission writes counts against the container's memory, and
     # isolate only limits the size of each file (output_size), not the total,
     # so keep the size caps. See docker/README.md.
     tmpfs:
       - /var/lib/isolate:mode=755,exec,size=${EXECUTOR_BOX_TMPFS_SIZE:-4G}
-      - /tmp:mode=1777,size=${EXECUTOR_TMP_TMPFS_SIZE:-4G}
+      - /tmp:mode=1777,size=${EXECUTOR_TMP_TMPFS_SIZE:-2G}
       - /run:mode=755,size=16M
 
     # Longer than SHUTDOWN_TIMEOUT so in-flight requests can finish or be
