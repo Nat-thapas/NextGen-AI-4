@@ -110,6 +110,9 @@ type batchCase struct {
 	Output   string    `json:"output"`
 	Metadata string    `json:"metadata"`
 	Limit    ExecLimit `json:"limit"`
+	// Marker is a file the case creates in the box (not by the runner, so not
+	// sent to it); its existence is reported as caseOutcome.Marked.
+	Marker string `json:"-"`
 }
 
 type batchConfig struct {
@@ -143,10 +146,16 @@ type pytestReport struct {
 // ---------------------------------------------------------------------------
 // Validation schemas
 
-func limitSchema(what string, df ExecLimit, mx ExecLimit) *zog.StructSchema {
+// limitSchema validates a limit object. Missing fields get their default from
+// df, except that with defaultRlimits false, the memory, processes, open files
+// and output size are left at 0 for finishLimits to fill in.
+func limitSchema(what string, df ExecLimit, mx ExecLimit, defaultRlimits bool) *zog.StructSchema {
 	intField := func(name string, df int, mx int) *zog.NumberSchema[int] {
-		return zog.Int().
-			Default(df).
+		schema := zog.Int()
+		if defaultRlimits {
+			schema = schema.Default(df)
+		}
+		return schema.
 			GT(0, zog.Message(fmt.Sprintf("%s %s limit must be positive", what, name))).
 			LTE(mx, zog.Message(fmt.Sprintf("%s %s limit must be at most %d", what, name, mx)))
 	}
@@ -171,10 +180,13 @@ func limitSchema(what string, df ExecLimit, mx ExecLimit) *zog.StructSchema {
 
 // reservedFileNames can't be used as input file names: in high isolation,
 // input files sit in /box next to these (names starting with "__" are
-// reserved too).
+// reserved too). /box is also pytest's rootdir there, so pytest's config
+// files are reserved: pytest would read them as its configuration.
 var reservedFileNames = []string{
 	"submission.py", "submission_test.py", "conftest.py", "tests.json",
 	"runner.py", "config.json", "report.json", ".config",
+	"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+	"pyproject.toml", "tox.ini", "setup.cfg",
 }
 
 func validFileName(name string) bool {
@@ -229,25 +241,25 @@ func casesSchema(caseSchema *zog.StructSchema) *zog.SliceSchema {
 
 var execStdioSetSchema = zog.Struct(zog.Shape{
 	"isolationLevel": zog.String().Default("medium").OneOf([]string{"medium", "high"}, zog.Message("invalid isolation level")),
-	"limit":          limitSchema("stdio set", Config.Limit.Stdio.Default.Batch, Config.Limit.Stdio.Max.Batch),
+	"limit":          limitSchema("stdio set", Config.Limit.Stdio.Default.Batch, Config.Limit.Stdio.Max.Batch, true),
 	"files":          filesSchema(),
 	"cases": casesSchema(zog.Struct(zog.Shape{
 		"input": zog.String().Default(""),
 		"files": filesSchema(),
-		"limit": limitSchema("stdio case", Config.Limit.Stdio.Default.Isolated, Config.Limit.Stdio.Max.Isolated),
+		"limit": limitSchema("stdio case", Config.Limit.Stdio.Default.Isolated, Config.Limit.Stdio.Max.Isolated, false),
 	})),
 })
 
 var execUnitSetSchema = zog.Struct(zog.Shape{
 	"isolationLevel": zog.String().Default("low").OneOf([]string{"low", "medium", "high"}, zog.Message("invalid isolation level")),
-	"limit":          limitSchema("unit set", Config.Limit.Unit.Default.Batch, Config.Limit.Unit.Max.Batch),
+	"limit":          limitSchema("unit set", Config.Limit.Unit.Default.Batch, Config.Limit.Unit.Max.Batch, true),
 	"files":          filesSchema(),
 	"cases": casesSchema(zog.Struct(zog.Shape{
 		"files": filesSchema(),
 		"script": zog.String().
 			Required(zog.Message("test script is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return strings.TrimSpace(*v) != "" }, zog.Message("test script must not be empty")),
-		"limit": limitSchema("unit case", Config.Limit.Unit.Default.Isolated, Config.Limit.Unit.Max.Isolated),
+		"limit": limitSchema("unit case", Config.Limit.Unit.Default.Isolated, Config.Limit.Unit.Max.Isolated, false),
 	})),
 })
 

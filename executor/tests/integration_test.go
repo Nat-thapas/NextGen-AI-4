@@ -349,6 +349,14 @@ func TestValidation(t *testing.T) {
 		{"16 sets is fine", map[string]any{"version": pythonVersion, "submission": "x", "stdio_sets": manySets[:8], "unit_sets": manySets[9:]}, http.StatusOK},
 		{"too many cases", map[string]any{"version": pythonVersion, "submission": "x", "stdio_sets": []any{map[string]any{"cases": manyCases}}}, http.StatusUnprocessableEntity},
 		{"empty request", map[string]any{"version": pythonVersion, "submission": "x"}, http.StatusOK},
+		// In medium, case limits are applied under the set limit (see TestMediumCaseLimitDefaults).
+		{"medium case memory above set", stdioRequest("x", "medium", nil, withLimit(input(""), map[string]any{"memory": 4 << 30})), http.StatusUnprocessableEntity},
+		{"medium case output size above set", unitRequest("x", "medium", nil, withLimit(script("pass"), map[string]any{"output_size": 8 << 20})), http.StatusUnprocessableEntity},
+		{"medium case open files not below set", stdioRequest("x", "medium", map[string]any{"open_files": 20}, withLimit(input(""), map[string]any{"open_files": 20})), http.StatusUnprocessableEntity},
+		{"medium case processes above set", stdioRequest("x", "medium", map[string]any{"processes": 3}, withLimit(input(""), map[string]any{"processes": 4})), http.StatusUnprocessableEntity},
+		{"medium set processes below batch", stdioRequest("x", "medium", map[string]any{"processes": 4}, input(""), input(""), input(""), input("")), http.StatusUnprocessableEntity},
+		{"medium set open files 1", stdioRequest("x", "medium", map[string]any{"open_files": 1}, input("")), http.StatusUnprocessableEntity},
+		{"high case memory above set default", stdioRequest("x", "high", nil, withLimit(input(""), map[string]any{"memory": 4 << 30})), http.StatusOK},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -433,6 +441,21 @@ func TestStdio(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// In medium, case limits the request leaves out are capped at what the set
+// limit allows (open files: one less, for the batch runner's selector, which
+// the runner adds back), instead of failing setrlimit with IE.
+func TestMediumCaseLimitDefaults(t *testing.T) {
+	limits := "import resource\nprint(resource.getrlimit(resource.RLIMIT_AS)[0] >> 20, resource.getrlimit(resource.RLIMIT_NOFILE)[0])"
+	setLimit := map[string]any{"memory": 1 << 30, "open_files": 10, "processes": 3}
+	res := mustExecute(t, defaultServer, stdioRequest(limits, "medium", setLimit, input(""), input("")))
+	for i, r := range res.StdioSets[0] {
+		expectStatus(t, r, "OK")
+		if r.Output != "1024 10\n" {
+			t.Errorf("case %d: output = %q, want %q", i, r.Output, "1024 10\n")
+		}
 	}
 }
 
@@ -530,6 +553,26 @@ func TestUnit(t *testing.T) {
 						t.Errorf("expected SyntaxError in output:\n%s", r.Output)
 					}
 				}
+			})
+
+			// A test that ends the process with status 0 before its script
+			// finishes didn't pass.
+			t.Run("early exit with status 0", func(t *testing.T) {
+				res := mustExecute(t, defaultServer, unitRequest(submission, level, nil,
+					script("import os\nos._exit(0)"),
+					script("assert submission.add(1, 2) == 3"),
+				))
+				expectPassed(t, res.UnitSets[0][0], false)
+				if level != "low" { // low: the pytest run as a whole fails, so the set is IE
+					expectStatus(t, res.UnitSets[0][0], "RE")
+					if r := res.UnitSets[0][0]; r.ExitCode != 0 {
+						t.Errorf("exit_code = %d, want 0", r.ExitCode)
+					}
+					expectPassed(t, res.UnitSets[0][1], true)
+				}
+
+				res = mustExecute(t, defaultServer, unitRequest("import os\nos._exit(0)", level, nil, script("assert False")))
+				expectPassed(t, res.UnitSets[0][0], false)
 			})
 
 			t.Run("time limit", func(t *testing.T) {

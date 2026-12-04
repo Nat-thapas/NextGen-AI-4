@@ -2,8 +2,8 @@
 
 This file runs *inside* the isolate sandbox, copied in as
 ``submission_test.py``. It reads the tests from ``tests.json`` (a JSON list of
-``{"script": ..., "cwd": ...}``) and defines one pytest test function per
-script: ``test_0``, ``test_1``, ...
+``{"script": ..., "cwd": ..., "marker": ...}``) and defines one pytest test
+function per script: ``test_0``, ``test_1``, ...
 
 Each script becomes the body of its test function. The submission is available
 as the module ``submission``, imported when the test runs.
@@ -22,6 +22,12 @@ extra indentation. This means that:
 - a script with a syntax error fails only its own test;
 - a submission that fails to import fails each test with the real error,
   instead of breaking test collection for the whole module.
+
+If a test has a ``marker`` (in medium and high isolation, where the executor
+judges a test by its process's exit code), the test creates that file once its
+script has run without raising. The executor counts the test as passed only if
+the file exists, so code that exits the process early with status 0 (e.g.
+``os._exit(0)``) doesn't pass the test.
 
 pytest's assertion rewriting is applied to each script, so failed ``assert``
 statements show the usual introspection (e.g. ``assert 3 == 4``).
@@ -77,7 +83,7 @@ def _compile_body(index: int, source: str) -> typing.Callable[[dict], None]:
     return run
 
 
-def _define_test(index: int, source: str, cwd: str | None) -> typing.Callable[[], None]:
+def _define_test(index: int, source: str, cwd: str | None, marker: str | None) -> typing.Callable[[], None]:
     try:
         body = _compile_body(index, source)
     except Exception as exc:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), RecursionError, ...
@@ -102,6 +108,9 @@ def _define_test(index: int, source: str, cwd: str | None) -> typing.Callable[[]
                 body({"__name__": f"test_{index}", "submission": submission})
             finally:
                 os.chdir(previous_cwd)
+            if marker is not None:
+                with open(marker, "w", encoding="utf-8"):
+                    pass
 
     test.__name__ = test.__qualname__ = f"test_{index}"
     return test
@@ -113,7 +122,8 @@ def _load() -> None:
     for index, test in enumerate(tests):
         # Resolve now: relative to the box, which is the working directory here.
         cwd = os.path.abspath(test["cwd"]) if test.get("cwd") else None
-        globals()[f"test_{index}"] = _define_test(index, test["script"], cwd)
+        marker = os.path.abspath(test["marker"]) if test.get("marker") else None
+        globals()[f"test_{index}"] = _define_test(index, test["script"], cwd, marker)
 
 
 _load()

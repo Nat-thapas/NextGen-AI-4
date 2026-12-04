@@ -15,6 +15,6 @@ type ConfigType struct {
 
 var Config = ConfigType{
 	Path:        env.GetEnvWithDefault("FILE_CACHE_PATH", "/var/cache/nextgen-ai-executor/files"),
-	MaxSize:     env.GetSizeEnvWithDefault("FILE_CACHE_MAX_SIZE", 10<<30),
+	MaxSize:     env.GetSizeEnvWithDefault("FILE_CACHE_MAX_SIZE", 8<<30),
 	MaxFileSize: env.GetSizeEnvWithDefault("FILE_MAX_SIZE", 1<<30),
 }

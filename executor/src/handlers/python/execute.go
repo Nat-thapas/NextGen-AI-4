@@ -83,6 +83,9 @@ func (h *Handler) execute(c fiber.Ctx) error {
 		}
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(zog.Issues.Treeify(errs))
 	}
+	if errs := data.finishLimits(); len(errs) > 0 {
+		return c.Status(fiber.StatusUnprocessableEntity).JSON(zog.Issues.Treeify(errs))
+	}
 
 	// Pin the input files so they stay in the cache until the request is done.
 	if hashes := data.fileHashes(); len(hashes) > 0 {

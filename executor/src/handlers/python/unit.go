@@ -15,10 +15,12 @@ import (
 	"nextgen-ai-executor/executor/src/utils/logger"
 )
 
-// Unit sets put three things in the sandbox:
+// Unit sets put these things in the sandbox:
 //
 //   - submission.py: the submission, imported by the tests as `submission`;
 //   - tests.json: a JSON list of the tests (unitTest);
+//   - in medium and high isolation, each test's marker file, created by the
+//     test once its script has run (see finishedStatus);
 //   - submission_test.py: helpers/python/unit_test_module.py, which turns
 //     test i into the pytest test function test_i.
 
@@ -29,6 +31,24 @@ type unitTest struct {
 	// itself). The test changes into it before importing the submission, and
 	// back afterwards.
 	Cwd string `json:"cwd,omitempty"`
+	// Marker is a file, relative to the box, that the test creates once its
+	// script has run without raising (medium and high isolation; see
+	// finishedStatus).
+	Marker string `json:"marker,omitempty"`
+}
+
+// markerName is the marker file of test i of a medium batch.
+func markerName(i int) string { return fmt.Sprintf("__%d__passed__", i) }
+
+// finishedStatus adjusts the status of a medium or high unit test, which is
+// judged by its process's exit code: a test that exited with 0 without
+// creating its marker file stopped before its script finished (e.g. the code
+// called os._exit(0)), so it didn't pass.
+func finishedStatus(status string, marked bool) string {
+	if status == StatusOK && !marked {
+		return StatusRE
+	}
+	return status
 }
 
 // unitTestFiles returns the files needed to run the given tests.
@@ -183,9 +203,9 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 	cases := make([]batchCase, 0, end-start)
 	inputs := newBoxFiles()
 	for i, c := range set.Cases[start:end] {
-		tests = append(tests, unitTest{Script: c.Script, Cwd: caseDir(i)})
+		tests = append(tests, unitTest{Script: c.Script, Cwd: caseDir(i), Marker: markerName(i)})
 		inputs.add(caseDir(i), mergeFiles(set.Files, c.Files))
-		cases = append(cases, batchCase{Name: testName(i), Limit: c.Limit})
+		cases = append(cases, batchCase{Name: testName(i), Limit: c.Limit, Marker: markerName(i)})
 	}
 
 	files, paths, err := e.unitTestFiles(tests)
@@ -203,10 +223,11 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 	}
 
 	for i, o := range outcomes {
+		status := finishedStatus(o.Status, o.Marked)
 		e.result.UnitSets[setIdx][start+i] = ExecResultTest{
 			Output:     string(o.Output),
-			Passed:     o.Status == StatusOK,
-			Status:     o.Status,
+			Passed:     status == StatusOK,
+			Status:     status,
 			ExitCode:   o.Meta.ExitCode,
 			ExitSignal: o.Meta.ExitSignal,
 			Time:       o.Meta.Time.CPU.Seconds(),
@@ -220,19 +241,30 @@ func (e *execution) runUnitBatch(ctx context.Context, setIdx int, set ExecUnitSe
 func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, set ExecUnitSet, c ExecUnitCase) error {
 	limit := withAutoWall(c.Limit)
 
-	files, paths, err := e.unitTestFiles([]unitTest{{Script: c.Script}})
+	const marker = "__passed__"
+	files, paths, err := e.unitTestFiles([]unitTest{{Script: c.Script, Marker: marker}})
 	if err != nil {
 		logger.Logger.Error("handlers/python/unit: failed to serialize test script", "isolationLevel", "high", "error", err)
 		e.result.UnitSets[setIdx][caseIdx] = ExecResultTest{Status: StatusIE}
 		return nil
 	}
 
+	markerPath := filepath.Join(sandbox.Config.Path.Temp, uuid.NewString()+".passed")
+	defer func() {
+		if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Logger.Warn("handlers/python/unit: failed to delete temporary file", "isolationLevel", "high", "error", err, "markerPath", markerPath)
+		}
+	}()
+
 	options := sandbox.ExecOptions{
 		StdioMode:         "file",
 		Env:               e.env,
 		InputFileContents: files,
 		InputFilePaths:    paths,
-		Limit:             toSandboxLimit(limit),
+		OutputFilePaths: map[string]sandbox.ExecFilePath{
+			marker: {Path: markerPath, Perm: 0640},
+		},
+		Limit: toSandboxLimit(limit),
 	}
 	inputs := newBoxFiles()
 	inputs.add("", mergeFiles(set.Files, c.Files))
@@ -251,7 +283,8 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, se
 		return nil
 	}
 
-	status := classify(res.Metadata, res.Output, limit)
+	_, statErr := os.Stat(markerPath)
+	status := finishedStatus(classify(res.Metadata, res.Output, limit), statErr == nil)
 	e.result.UnitSets[setIdx][caseIdx] = ExecResultTest{
 		Output:     string(res.Output),
 		Passed:     status == StatusOK,

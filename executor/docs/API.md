@@ -73,7 +73,7 @@ The submission runs as a script (`__name__ == "__main__"`) with the case's
 | `files` | `File[]` | `[]` | [Input files](#input-files) for every case of the set. |
 | `cases[].input` | string | `""` | Sent to stdin. |
 | `cases[].files` | `File[]` | `[]` | [Input files](#input-files) for this case. |
-| `cases[].limit` | Limit | [case defaults](#limits) | Applies to each case. |
+| `cases[].limit` | Limit | [case defaults](#limits) | Applies to each case. In `medium`, it must fit within the set's `limit` (see [Limits](#medium-case-limits)). |
 
 ### Unit sets
 
@@ -108,7 +108,7 @@ A case passes if its function returns without raising, so use `assert`:
 | `files` | `File[]` | `[]` | [Input files](#input-files) for every case of the set. |
 | `cases[].script` | string | — (**required**, not blank) | Body of the test function. Multi-line scripts are fine. |
 | `cases[].files` | `File[]` | `[]` | [Input files](#input-files) for this case. |
-| `cases[].limit` | Limit | [case defaults](#limits) | Used by `medium` and `high`. **Ignored by `low`.** |
+| `cases[].limit` | Limit | [case defaults](#limits) | Used by `medium` and `high`. **Ignored by `low`.** In `medium`, it must fit within the set's `limit` (see [Limits](#medium-case-limits)). |
 
 Things to know when writing scripts:
 
@@ -136,7 +136,7 @@ Things to know when writing scripts:
 
 | Field | Type | Notes |
 |---|---|---|
-| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/`, `\`, `:` or `=`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`. |
+| `path` | string | **Required.** File name in the case's working directory. A plain name: no `/`, `\`, `:` or `=`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`, or one of pytest's config files (`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `pyproject.toml`, `tox.ini`, `setup.cfg`), which pytest would read in `high` unit sets. |
 | `sha256` | string | **Required.** SHA-256 of the content, 64 lower-case hex digits. The file must be in the [file cache](#file-cache). |
 
 - A set's `files` go to every case of the set. When a case's `files` has the
@@ -159,12 +159,14 @@ Things to know when writing scripts:
   submission and running its script, and changes back afterwards. In `low`,
   the submission is imported only once (by the first test), so module-level
   code that reads files sees the first test's files.
-- Writing to an input file fails with `PermissionError` (mode `0444`). The
-  working directory is writable, so new files can be created next to them.
-  The rest depends on the executor's `INPUT_FILE_MODE` (see the README's
+- Writing to an input file fails (mode `0444`). The working directory is
+  writable, so new files can be created next to them. The rest depends on the
+  executor's `INPUT_FILE_MODE` (see the README's
   [Input file modes](../README.md#input-file-modes)):
   - `mount` (default): files are **read-only bind mounts** of the cached files
-    (`noexec`). `chmod`, `utime`, deleting, renaming or replacing them, and
+    (`noexec`). Opening one for writing raises `PermissionError`, except with
+    `"w"` (which truncates): that raises `OSError` with `EROFS`
+    (`Read-only file system`). Catch `OSError` to handle both. `chmod`, `utime`, deleting, renaming or replacing them, and
     unmounting or remounting them, fail with other `OSError`s (`EROFS`,
     `EBUSY`, `EPERM`, ...). They don't use sandbox space. Each mount adds
     roughly 0.1 ms to sandbox setup (one mount per file per case).
@@ -206,6 +208,23 @@ fields get the default for that context.
   for programs that need threads (e.g. `threading`, `multiprocessing`, torch
   `DataLoader` workers).
 - Values above the maximum are rejected with `422`.
+- <a id="medium-case-limits"></a>In `medium`, the set's `limit` applies to the
+  whole sandbox, and each case's `memory`, `processes`, `open_files` and
+  `output_size` are applied inside it, so they can't exceed the set's:
+  - A case value above the set's value is rejected with `422`. For
+    `open_files`, the case value must be at least 1 below the set's, because
+    the batch runner keeps one file descriptor open in every case.
+  - A case field that is left out gets the case default, capped at the set's
+    value (minus 1 for `open_files`). So lowering a set limit lowers the
+    cases' defaults too.
+  - The set's `processes` must be at least the number of cases in a batch
+    plus 1 (`min(cases, 64) + 1`), for the batch runner and one process per
+    case. The default of 128 always is.
+  - The set's `open_files` must also leave room for the batch runner, which
+    keeps one file descriptor open per case of the batch, plus the ones
+    Python itself uses. This isn't checked: if it's too low, the cases get
+    `IE`. With 64 cases, 40 was too low and 80 was enough. The default of 512
+    is always enough.
 
 **Defaults and maxima.** MiB = 1,048,576 bytes.
 
@@ -323,7 +342,7 @@ Statuses are checked in this order, and the first match wins:
 | `TLE` | Time limit exceeded | The process was killed for timing out, or used more CPU or wall time than its limit. |
 | `MLE` | Memory limit exceeded | A non-zero exit whose output ends with an allocation failure (`MemoryError`, numpy's `_ArrayMemoryError`, torch's `can't allocate memory`, `std::bad_alloc`, …), **or** peak RSS > `memory`, **or** a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. |
 | `OLE` | Output limit exceeded | A non-zero exit, and output length ≥ `output_size`. |
-| `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**. |
+| `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**, and in `medium` and `high`, a test whose process exited with code 0 before its script finished (e.g. the code called `os._exit(0)`); `exit_code` is then `0`. |
 | `OK` | Ran to completion | Exit code 0. For stdio this does **not** mean the output is correct. |
 
 Because the limits are enforced by the operating system, `TLE`, `MLE` and
@@ -334,7 +353,7 @@ Because the limits are enforced by the operating system, `TLE`, `MLE` and
 | | `output` | `time` / `memory` | `passed` |
 |---|---|---|---|
 | Stdio `medium` / `high` | stdout + stderr | measured for each case | — |
-| Unit `high` / `medium` | full pytest terminal output for that test | measured for each case | `status == "OK"` and exit code 0 |
+| Unit `high` / `medium` | full pytest terminal output for that test | measured for each case | `status == "OK"`: exit code 0, and the test's script ran to the end |
 | Unit `low` | Failure report only (pytest `longrepr` for setup/call/teardown). Empty when the test passed. | `time` = pytest's duration for the test (wall-clock); `memory` = peak memory of the whole pytest run, the same for every test in the set | pytest outcome is `passed` |
 
 More unit `low` details:

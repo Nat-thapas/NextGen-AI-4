@@ -19,14 +19,16 @@ type caseOutcome struct {
 	Output []byte
 	Meta   sandbox.ExecResultMeta
 	Status string
+	// Marked reports whether the case created its marker file (batchCase.Marker).
+	Marked bool
 }
 
 // runBatch runs several cases in a single sandbox using the batch runner
 // (medium isolation). The runner forks one process per case and writes an
 // output file and an isolate-style metadata file for each.
 //
-// cases must have Input/Name and Limit set; output and metadata names are
-// filled in here. files and paths are extra files to put in the sandbox, and
+// cases must have Input/Name and Limit set, and may have a Marker; output and
+// metadata names are filled in here. files and paths are extra files to put in the sandbox, and
 // inputs the cases' input files and working directories.
 //
 // The returned error is non-nil only for fatal errors (see isFatal); sandbox
@@ -62,6 +64,9 @@ func (e *execution) runBatch(
 		cases[i].Limit = withAutoWall(cases[i].Limit)
 		outputFiles[cases[i].Output] = sandbox.ExecFilePath{Path: filepath.Join(tempFolder, cases[i].Output), Perm: 0644}
 		outputFiles[cases[i].Metadata] = sandbox.ExecFilePath{Path: filepath.Join(tempFolder, cases[i].Metadata), Perm: 0644}
+		if cases[i].Marker != "" {
+			outputFiles[cases[i].Marker] = sandbox.ExecFilePath{Path: filepath.Join(tempFolder, cases[i].Marker), Perm: 0644}
+		}
 	}
 
 	// The runner's own limits: each case process inherits the runner's
@@ -127,6 +132,10 @@ func (e *execution) runBatch(
 			continue
 		}
 		outcomes[i] = caseOutcome{Output: output, Meta: meta, Status: classify(meta, output, c.Limit)}
+		if c.Marker != "" {
+			_, err := os.Stat(filepath.Join(tempFolder, c.Marker))
+			outcomes[i].Marked = err == nil
+		}
 	}
 
 	return outcomes, nil

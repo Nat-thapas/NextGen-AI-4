@@ -216,7 +216,7 @@ volumes:
   from it through read-only bind mounts, and the kernel's page cache keeps
   frequently used files in memory, shared by all sandboxes. (With
   `INPUT_FILE_MODE=copy` they are copied from it into each sandbox instead.)
-- `FILE_CACHE_MAX_SIZE` (default 10 GiB) caps its size. The least recently
+- `FILE_CACHE_MAX_SIZE` (default 8 GiB) caps its size. The least recently
   used files are deleted when an upload doesn't fit. Make sure the volume's
   filesystem has that much free space, plus room for uploads in progress
   (they are written to `.tmp` in the volume before being checked).

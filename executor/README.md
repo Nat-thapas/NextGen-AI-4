@@ -245,7 +245,8 @@ cache into the sandbox, one mount per file and case.
 - Setting up the mounts costs about 0.1 ms per file per case: a 64-case
   `medium` batch with 32 files per case starts about 0.16 s later.
 - A program can't modify, replace, rename or delete an input file, or make it
-  writable. Writing fails with `PermissionError`, and `chmod`, `unlink`,
+  writable. Writing fails (`PermissionError`, or `OSError` with `EROFS` when
+  opening with `"w"`, which truncates), and `chmod`, `unlink`,
   `rename`, remounting and so on fail too. All mounts point at the cached
   file itself, so this is what keeps one submission from changing the files
   every other submission sees.
@@ -302,6 +303,7 @@ Other things to keep in mind:
 │   │   ├── check.go             # Startup check that input files can be bind-mounted (INPUT_FILE_MODE=mount)
 │   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
 │   │   ├── schema.go            # Request/response types + zog validation schemas
+│   │   ├── limits.go            # Case limit defaults and checks against the set limit (medium)
 │   │   └── config.go            # Interpreter paths, versions, request caps, limit defaults & maxima
 │   ├── sandbox/
 │   │   ├── sandbox.go           # isolate wrapper: box pool, init/run/cleanup, file I/O

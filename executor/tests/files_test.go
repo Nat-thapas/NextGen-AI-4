@@ -172,6 +172,8 @@ func TestFileValidation(t *testing.T) {
 		{"escaping path", []map[string]any{ref("../a.csv")}},
 		{"absolute path", []map[string]any{ref("/etc/passwd")}},
 		{"reserved name", []map[string]any{ref("submission.py")}},
+		{"pytest config file", []map[string]any{ref("pytest.ini")}},
+		{"pyproject.toml", []map[string]any{ref("pyproject.toml")}},
 		{"double underscore", []map[string]any{ref("__stdin__")}},
 		{"colon", []map[string]any{ref("a:b.txt")}},
 		{"equals sign", []map[string]any{ref("a=b.txt")}},
