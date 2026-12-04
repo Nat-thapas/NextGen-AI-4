@@ -70,7 +70,8 @@ func (e *execution) unitTestFiles(tests []unitTest) (map[string]sandbox.ExecFile
 func testName(i int) string { return fmt.Sprintf("test_%d", i) }
 
 // runUnitSet runs all tests of a unit set in a single pytest process
-// (low isolation). Only the set-level limit applies.
+// (low isolation), after pre-importing the heavy packages the code imports.
+// Only the set-level limit applies.
 func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet) error {
 	results := e.result.UnitSets[setIdx]
 	setAll := func(r ExecResultTest) {
@@ -91,6 +92,9 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 		setAll(ExecResultTest{Status: StatusIE})
 		return nil
 	}
+	// The batch runner pre-imports the heavy packages the code imports, then
+	// runs pytest in its own process (see helpers/python/batch_runner.py).
+	paths["runner.py"] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
 	if e.data.ColoredDiagnostics {
 		paths["conftest.py"] = sandbox.ExecFilePath{Path: Config.Path.UnitColorConfTest, Perm: 0644}
 	}
@@ -116,7 +120,7 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 
 	res, err := sandbox.Execute(ctx,
 		[]string{
-			e.pythonPath, "-IBu", "-m", "pytest",
+			e.pythonPath, "-IBu", "runner.py", "pytest",
 			"-p", "no:cacheprovider",
 			"--json-report", "--json-report-file=report.json",
 			"--json-report-omit", "collectors", "log", "traceback", "streams", "warnings", "keywords",

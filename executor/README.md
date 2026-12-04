@@ -164,7 +164,7 @@ precedence. All values are read **once at startup**.
 | `INPUT_FILE_MODE` | `mount` | How [input files](#input-files) get into the sandbox: `mount` (read-only bind mounts, checked at startup) or `copy` (read-only copies in the box). Any other value aborts startup. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
 | `PYTHON_AVAILABLE_VERSIONS` | `3.13` | Comma-separated list of accepted `version` values (no spaces). |
-| `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit). |
+| `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit); also pre-imports packages for low-isolation unit sets. |
 | `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
 | `PYTHON_MATPLOTLIB_CACHE_DIR` | *(empty)* | Directory with a pre-built matplotlib font cache, copied into every sandbox. Without it, matplotlib rebuilds its cache on every run: that is slow, and it starts a thread, which fails under the default 1-process limit. Build it with `MPLCONFIGDIR=<dir> python3 -c "import matplotlib.pyplot"`, and rebuild it when matplotlib is upgraded. The Docker image does this at build time. |
@@ -197,7 +197,7 @@ environment variables. See [docs/API.md § Limits](docs/API.md#limits).
 
 | Level | Stdio sets | Unit sets | How it runs |
 |---|:-:|:-:|---|
-| `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) |
+| `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) The heavy packages the code uses are imported before the tests start, as in `medium`, so the first test that uses one isn't charged for importing it. |
 | `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
 | `high` | ✅ | ✅ | **One sandbox per case.** Strongest isolation and the most accurate measurements, but slowest, and it uses the most boxes. |
 
@@ -315,7 +315,7 @@ Other things to keep in mind:
 │       ├── logger/              # slog logger
 │       └── response/            # Error response helper
 ├── helpers/python/
-│   ├── batch_runner.py          # Medium-isolation runner (runs inside the sandbox)
+│   ├── batch_runner.py          # Medium-isolation runner, low-isolation pre-import (runs inside the sandbox)
 │   ├── unit_test_module.py      # Builds pytest tests from unit-test scripts (runs inside the sandbox)
 │   └── unit_color_conftest.py   # Colours low-isolation failure reports
 ├── tests/

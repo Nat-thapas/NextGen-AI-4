@@ -1,4 +1,4 @@
-"""Batch runner for medium-isolation sets.
+"""Batch runner for medium-isolation sets, also used to pre-import for low ones.
 
 This script runs *inside* the isolate sandbox (copied in as ``runner.py``). It
 reads ``config.json``, forks one child process per case, applies per-case
@@ -15,6 +15,11 @@ Modes (``config["mode"]``):
 - ``unit``: each child runs ``pytest`` on one test function
   (``submission_test.py::<name>``). Output goes to the case's output file. The
   test itself changes into its working directory (see unit_test_module.py).
+
+Low isolation (``runner.py pytest <args>``): no config.json and no forking.
+The runner pre-imports like unit mode below, then runs ``pytest <args>`` over
+the whole set in its own process, so that the first test that imports a heavy
+package isn't charged for importing it.
 
 Before forking, the parent imports the heavy packages (see ``PREIMPORT_PACKAGES``)
 that the submission (and, in unit mode, the test scripts) import, so that the
@@ -242,6 +247,27 @@ def preimport(sources: list[str]) -> None:
     flush_stdio()
 
 
+def unit_sources(submission_path: str) -> list[str]:
+    """The submission and the test scripts of a unit set, to scan for imports."""
+    sources: list[str] = []
+    try:
+        with open(submission_path, "r", encoding="utf-8") as f:
+            sources.append(f.read())
+        with open(UNIT_TESTS_PATH, "r", encoding="utf-8") as f:
+            sources.extend(test["script"] for test in json.load(f))
+    except Exception:  # noqa: BLE001, S110  # pre-importing is only an optimization
+        pass
+    return sources
+
+
+def run_pytest(args: list[str]) -> typing.NoReturn:
+    """Low isolation: pre-import, then run pytest with args in this process."""
+    import pytest
+
+    preimport(unit_sources("submission.py"))
+    sys.exit(pytest.main(args))
+
+
 def flush_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -270,15 +296,7 @@ def main() -> None:
     else:
         import pytest  # noqa: F401  # import once here so children don't have to
 
-        sources: list[str] = []
-        try:
-            with open(config["submission"], "r", encoding="utf-8") as f:
-                sources.append(f.read())
-            with open(UNIT_TESTS_PATH, "r", encoding="utf-8") as f:
-                sources.extend(test["script"] for test in json.load(f))
-        except Exception:  # noqa: BLE001, S110  # pre-importing is only an optimization
-            pass
-        preimport(sources)
+        preimport(unit_sources(config["submission"]))
 
     # Note: the selector's file descriptor is inherited by every child, which
     # is why the Go side adds 1 to each case's open-file limit.
@@ -339,4 +357,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["pytest"]:
+        run_pytest(sys.argv[2:])
+    else:
+        main()

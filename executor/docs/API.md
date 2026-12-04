@@ -362,6 +362,12 @@ More unit `low` details:
 - If the pytest run as a whole hits a set-level limit or an internal error,
   **every** case gets that status (`TLE`/`MLE`/`OLE`/`IE`). For a limit
   status, `memory` is still the run's peak memory; all other fields are zeroed.
+- Before running pytest, the set's sandbox pre-imports the same packages as a
+  [medium batch](#medium-preimport) (the ones the submission or a test script
+  imports). So the first test that imports, say, torch isn't charged for
+  importing it in its `time`. The import time still counts towards the
+  set-level limit. The submission itself is still imported by the first test,
+  so its module-level code counts towards that test's `time`.
 
 ---
 

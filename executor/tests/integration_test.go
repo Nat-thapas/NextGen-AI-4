@@ -969,8 +969,8 @@ func TestScientificPreimportStdio(t *testing.T) {
 	}
 }
 
-// Medium batches pre-import the allowed packages that the submission (or, for
-// unit sets, a test script) imports; high isolation doesn't.
+// Medium batches and low unit sets pre-import the allowed packages that the
+// submission (or, for unit sets, a test script) imports; high isolation doesn't.
 func TestScientificPreimport(t *testing.T) {
 	requireScientific(t)
 	// Checks whether torch was already imported before its import statement.
@@ -986,7 +986,7 @@ import sys
 preloaded = "pandas" in sys.modules
 import pandas as pd
 assert int(pd.Series([submission.x, 2]).sum()) == 3
-assert preloaded == (submission.level == "medium")
+assert preloaded == (submission.level != "high")
 `
 	setLimit := map[string]any{"time": map[string]any{"cpu": 15}}
 	for _, level := range []string{"medium", "high"} {
@@ -1009,6 +1009,15 @@ assert preloaded == (submission.level == "medium")
 			})
 		})
 	}
+	t.Run("low/unit", func(t *testing.T) {
+		if !lowAvailable {
+			t.Skip("pytest-json-report is not available inside the sandbox")
+		}
+		t.Parallel()
+		res := mustExecute(t, defaultServer, unitRequest("x = 1\nlevel = \"low\"\n", "low", setLimit, script(unitScript)))
+		expectStatus(t, res.UnitSets[0][0], "OK")
+		expectPassed(t, res.UnitSets[0][0], true)
+	})
 }
 
 // Allocation failures under the address-space limit are reported as MLE.
