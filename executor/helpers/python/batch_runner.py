@@ -29,6 +29,7 @@ parent, and the import time no longer counts towards each case's CPU time.
 """
 
 import ast
+import gc
 import importlib
 import json
 import os
@@ -311,6 +312,12 @@ def main() -> None:
         import pytest  # noqa: F401  # import once here so children don't have to
 
         preimport(unit_sources(config["submission"]))
+
+    # Move everything allocated so far (mostly the pre-imported packages) out of
+    # the garbage collector's reach. Otherwise a collection in a child walks
+    # all of these inherited objects and writes to them, which copies their
+    # memory pages: up to a few hundred ms of CPU time per case with torch.
+    gc.freeze()
 
     # Note: the selector's file descriptor is inherited by every child, which
     # is why the Go side adds 1 to each case's open-file limit.
