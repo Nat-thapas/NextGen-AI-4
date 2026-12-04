@@ -102,7 +102,7 @@ sequenceDiagram
     I->>A: start in the box (namespaces, chroot, sandbox user)
     A->>A: prctl(PR_SET_DUMPABLE, 0)
     A->>E: uid, gid + fds: ipc, uts, net, pid, mnt ns,<br/>root directory, its stdout and stderr
-    E->>W: connect; job JSON + the 8 fds (SCM_RIGHTS)
+    E->>W: connect#59; job JSON + the 8 fds (SCM_RIGHTS)
     W->>W: check the job (uid ≠ 0, namespaces ≠ its own)
     W->>W: setns(pid ns): its children go into the box's pid namespace
     W->>J: fork()

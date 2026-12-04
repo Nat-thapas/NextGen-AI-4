@@ -552,10 +552,10 @@ def run_program(argv: list[str]) -> int:
                 source = f.read()
 
         module = types.ModuleType("__main__")
-        module.__builtins__ = builtins  # ty: ignore[unresolved-attribute]
+        module.__builtins__ = builtins  # ty: ignore[missing-attribute]
         if filename != "<string>":
             module.__file__ = filename
-            module.__cached__ = None  # ty: ignore[unresolved-attribute]
+            module.__cached__ = None  # ty: ignore[missing-attribute]
             module.__loader__ = importlib.machinery.SourceFileLoader("__main__", filename)
         sys.modules["__main__"] = module
         code = compile(source, filename, "exec")
@@ -574,11 +574,11 @@ def run_program(argv: list[str]) -> int:
 def finish(code: int) -> typing.NoReturn:
     """Exit like the interpreter: wait for threads, run atexit handlers, flush."""
     try:
-        threading._shutdown()  # noqa: SLF001  # ty: ignore[unresolved-attribute]  # what the interpreter calls at exit
+        threading._shutdown()  # ty: ignore[missing-attribute]  # what the interpreter calls at exit
     except BaseException:  # noqa: BLE001, S110
         pass
     try:
-        atexit._run_exitfuncs()  # noqa: SLF001
+        atexit._run_exitfuncs()
     except BaseException:  # noqa: BLE001, S110
         pass
     for stream in (sys.stdout, sys.stderr):
