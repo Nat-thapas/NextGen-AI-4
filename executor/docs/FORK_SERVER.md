@@ -157,12 +157,15 @@ are two fork servers per Python version:
 
 | Kind | Pre-imports | RSS | Fork + exit of a trivial job |
 |---|---|---|---|
-| light | pytest, pytest-json-report, a few stdlib modules | ~30 MiB | ~1.5 ms |
+| light | pytest, its built-in and installed plugins, and the stdlib modules they use | ~30 MiB | ~1.5 ms |
 | heavy | the above plus numpy, pandas, scipy, scikit-learn, opencv, matplotlib, torch, torchvision and their common submodules | ~480 MiB | ~15 ms |
 
 The full lists are `LIGHT_PACKAGES` and `HEAVY_PACKAGES` in
-`fork_server.py`. A package that fails to import is skipped and logged at
-startup.
+`fork_server.py`, plus pytest's plugins (`preimport_pytest_plugins`: its
+`default_plugins` and the `pytest11` entry points, so new plugins are picked
+up). `import pytest` alone doesn't import those plugins: every `pytest.main`
+would, which took ~0.1 s of CPU time per unit test. A package that fails to
+import is skipped and logged at startup.
 
 The executor picks the heavy fork server when the submission or a test script
 contains one of the heavy packages' names as a word (`heavyImport` in
@@ -379,14 +382,14 @@ existed) and on. Each request has one set:
 | complex stdio | `medium` | 2.1 → 28.8 | 1.48 → 0.06 s | 254 → 379 MiB |
 | | `high` | 0.9 → 20.3 | 3.51 → 0.13 s | 309 → 380 MiB |
 | | `extra_high` | 0.9 → 0.9 | 3.51 → 3.46 s | 309 → 309 MiB |
-| simple unit | `low` | 46 → 112 | — | 34 → 30 MiB |
-| | `medium` | 13.5 → 15.9 | 0.15 → 0.14 s | 28 → 29 MiB |
-| | `high` | 5.1 → 14.6 | 0.31 → 0.10 s | 33 → 29 MiB |
-| | `extra_high` | 4.5 → 5.1 | 0.35 → 0.30 s | 33 → 33 MiB |
-| complex unit | `low` | 2.3 → 26.2 | 0.20 → 0.03 s | 318 → 384 MiB |
-| | `medium` | 1.7 → 17.1 | 1.86 → 0.18 s | 264 → 383 MiB |
-| | `high` | 0.7 → 12.9 | 4.43 → 0.22 s | 318 → 384 MiB |
-| | `extra_high` | 0.7 → 0.7 | 4.40 → 4.41 s | 318 → 318 MiB |
+| simple unit | `low` | 46 → 145 | — | 34 → 29 MiB |
+| | `medium` | 13.5 → 23.9 | 0.15 → 0.09 s | 28 → 29 MiB |
+| | `high` | 5.1 → 21.3 | 0.31 → 0.06 s | 33 → 29 MiB |
+| | `extra_high` | 4.5 → 5.1 | 0.35 → 0.31 s | 33 → 33 MiB |
+| complex unit | `low` | 2.3 → 28.8 | 0.20 → 0.02 s | 318 → 382 MiB |
+| | `medium` | 1.7 → 20.1 | 1.86 → 0.15 s | 264 → 382 MiB |
+| | `high` | 0.7 → 14.9 | 4.43 → 0.19 s | 318 → 383 MiB |
+| | `extra_high` | 0.7 → 0.7 | 4.40 → 4.40 s | 318 → 318 MiB |
 
 - `extra_high` doesn't change (it never uses fork servers), which shows the
   measurements are comparable.
@@ -398,9 +401,14 @@ existed) and on. Each request has one set:
   drops from 1.5–4.4 s to 0.03–0.22 s). Without fork servers, CPU time per
   case went *up* with load (3.5 s against ~1.2 s on an idle machine): with
   every box importing torch at once, the cores were saturated.
-- The remaining CPU time in unit sets (~0.1 s per test in `medium` and
-  `high`) is mostly pytest's own startup per test process (plugin discovery,
-  configuration), not imports.
+- **Unit tests cost more than stdio cases** even when trivial: `medium` and
+  `high` run a whole `pytest.main` per test. With everything pre-imported,
+  that is still ~0.05 s of CPU time (registering plugins, configuration,
+  collecting fixtures, and two `gc.collect()` calls by pytest's
+  unraisable-exception plugin), against ~0.006 s for a trivial stdio case.
+- Response times aren't comparable between simple and complex rows: the
+  simple runs keep 32 × 10 cases in flight for 16 boxes, the complex ones
+  8 × 5, so simple requests mostly wait in the queue.
 
 ## isolate behaviour this relies on
 

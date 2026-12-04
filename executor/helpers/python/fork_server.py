@@ -57,11 +57,27 @@ import typing
 LIGHT_PACKAGES = [
     "pytest",
     "_pytest.assertion.rewrite",
+    "_pytest._argcomplete",
     "pytest_jsonreport.plugin",
     "ast",
     "json",
     "linecache",
     "selectors",
+    # Imported by pytest's plugins and importlib.metadata during every
+    # pytest.main (with the plugins, see preimport_pytest_plugins: ~0.1 s
+    # of CPU time per test).
+    "base64",
+    "csv",
+    "difflib",
+    "email.message",
+    "email.parser",
+    "faulthandler",
+    "importlib.metadata",
+    "ipaddress",
+    "pdb",
+    "unittest",
+    "urllib.parse",
+    "xml.etree.ElementTree",
 ]
 HEAVY_PACKAGES = [
     *LIGHT_PACKAGES,
@@ -174,6 +190,22 @@ def preimport(names: list[str]) -> list[str]:
     return failed
 
 
+def preimport_pytest_plugins() -> list[str]:
+    """Import pytest's built-in plugins and the installed ones (entry points),
+    which pytest imports in every pytest.main, not when pytest is imported.
+    Returns the ones that failed."""
+    try:
+        import importlib.metadata
+
+        from _pytest.config import default_plugins
+
+        names = [f"_pytest.{name}" for name in default_plugins]
+        names += [ep.module for ep in importlib.metadata.entry_points(group="pytest11")]
+    except BaseException as exc:  # noqa: BLE001  # pytest missing or changed: jobs import what they need
+        return [f"pytest plugins: {type(exc).__name__}: {exc}"]
+    return preimport(names)
+
+
 def thread_count() -> int:
     return len(os.listdir("/proc/self/task"))
 
@@ -193,7 +225,7 @@ def main() -> None:
     libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 
     start = time.monotonic()
-    failed = preimport(PACKAGES[args.kind])
+    failed = preimport(PACKAGES[args.kind]) + preimport_pytest_plugins()
     # Buffered output would be written again by every forked process.
     sys.stdout.flush()
     sys.stderr.flush()
