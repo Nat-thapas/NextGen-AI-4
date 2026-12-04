@@ -924,6 +924,27 @@ func TestScientificTypicalSet(t *testing.T) {
 	}
 }
 
+// Importing pandas seeds numpy's global random state (it imports
+// numpy.random). The medium batch runner pre-imports pandas before forking,
+// so each case must reseed it, or every case gets the same sequence.
+func TestPreimportNumpyRandomPerCase(t *testing.T) {
+	requireScientific(t)
+	const n = 4
+	cases := make([]map[string]any, n)
+	for i := range cases {
+		cases[i] = input("")
+	}
+	res := mustExecute(t, defaultServer, stdioRequest("import pandas\nimport numpy as np\nprint(np.random.rand())", "medium", nil, cases...))
+	seen := map[string]int{}
+	for i, r := range res.StdioSets[0] {
+		expectStatus(t, r, "OK")
+		if j, ok := seen[r.Output]; ok && r.Status == "OK" {
+			t.Errorf("cases %d and %d got the same np.random value %q", j, i, r.Output)
+		}
+		seen[r.Output] = i
+	}
+}
+
 // preimportSubmission imports every package the medium batch runner
 // pre-imports (and the submodules scientificPrograms use), so the runner
 // imports them all before forking, then runs the program given on stdin.

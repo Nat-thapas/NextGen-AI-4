@@ -153,6 +153,20 @@ def write_metadata(
                 f.write(f"message:Exited with status code {exit_code}\n")
 
 
+def reseed_after_fork() -> None:
+    """Give the child its own numpy global random state. Runs in the child process.
+
+    numpy seeds its global RandomState from OS entropy when numpy.random is
+    first imported. Some pre-imported packages (pandas, sklearn, torchvision)
+    import it, so without this every child of a batch would inherit the same
+    state and get the same np.random sequence. Python's random module reseeds
+    itself after fork, and torch's default generator is deterministic anyway.
+    """
+    np_random = sys.modules.get("numpy.random")
+    if np_random is not None:
+        np_random.seed()  # no argument: fresh OS entropy
+
+
 def setup_child(case: Case, redirect_stdin: bool) -> None:
     """Apply the case's limits and redirect stdio. Runs in the child process."""
     limit = case["limit"]
@@ -308,6 +322,7 @@ def main() -> None:
 
         if pid == 0:  # Child process
             try:
+                reseed_after_fork()
                 setup_child(case, redirect_stdin=(mode == "stdio"))
             except BaseException:  # noqa: BLE001  # any setup failure is an internal error
                 os.kill(os.getpid(), SETUP_ERROR_SIGNAL)
