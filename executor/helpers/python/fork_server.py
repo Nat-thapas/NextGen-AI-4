@@ -9,8 +9,10 @@ mechanism and its security properties.
 
 Processes:
 
-- The **zygote** (this script's main process) imports the packages, freezes
-  the garbage collector, opens the listening socket and forks the workers. It
+- The **zygotes**, one per kind, form a chain (see ``PACKAGES``): this
+  script's main process is the base one. Each imports its kind's packages,
+  freezes the garbage collector, forks the next kind's zygote (which imports
+  more on top), then opens its listening socket and forks its workers. It
   then only restarts workers that die, and reaps the jobs they leave behind.
   It never runs a job, so it stays in the same state for its whole life.
 - Each **worker** accepts one connection at a time from the executor. A
@@ -50,10 +52,13 @@ import traceback
 import types
 import typing
 
-# Packages to import, by fork server kind. A "light" zygote serves code that
-# doesn't import any heavy package; forking it is ~10x cheaper. Keep the
-# top-level names of "heavy" in sync with heavyPackages in
-# src/handlers/python/forkserver.go, which routes code between the two.
+# Packages to import, by fork server kind. The kinds form a chain, lightest
+# first: each kind's zygote is forked from the previous one's after its
+# imports, imports its own packages on top, and so holds everything the
+# previous kinds hold. Forking costs time proportional to the zygote's memory
+# (~1.1 ms for base, ~15 ms for torch), so the executor routes code to the
+# lightest kind that has every package it mentions; keep the top-level names in
+# sync with the patterns in src/handlers/python/forkserver.go.
 # The pytest entries of LIGHT_PACKAGES are mirrored in PYTEST_PREIMPORT_MODULES in
 # batch_runner.py, for medium unit batches started without a fork server.
 LIGHT_PACKAGES = [
@@ -80,10 +85,10 @@ LIGHT_PACKAGES = [
     "unittest",
     "urllib.parse",
     "xml.etree.ElementTree",
-]
-HEAVY_PACKAGES = [
-    *LIGHT_PACKAGES,
+    # Adds only ~6 MiB and ~0.3 ms per fork.
     "numpy",
+]
+SCIENTIFIC_PACKAGES = [
     "pandas",
     "scipy",
     "scipy.integrate",
@@ -110,6 +115,8 @@ HEAVY_PACKAGES = [
     "cv2",
     "matplotlib",
     "matplotlib.pyplot",
+]
+TORCH_PACKAGES = [
     "torch",
     "torch.nn",
     "torch.nn.functional",
@@ -121,7 +128,15 @@ HEAVY_PACKAGES = [
     "torchvision.transforms",
     "torchvision.transforms.v2",
 ]
-PACKAGES = {"light": LIGHT_PACKAGES, "heavy": HEAVY_PACKAGES}
+# Each kind's own packages (on top of the previous kinds'), in chain order.
+PACKAGES = {
+    # Only what this script imports itself (~1.1 ms per fork): for stdio code
+    # that mentions none of the packages, e.g. typical algorithm problems.
+    "base": [],
+    "light": LIGHT_PACKAGES,
+    "scientific": SCIENTIFIC_PACKAGES,
+    "torch": TORCH_PACKAGES,
+}
 
 # The file descriptors sent with each job, in this order. The anchor opens the
 # namespaces and the root directory of its sandbox, and passes its own stdout
@@ -142,6 +157,8 @@ CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 # any user code. It also reports why on its status pipe, which is what the
 # worker actually checks; the status alone could come from the program.
 SETUP_ERROR_STATUS = 125
+# A zygote that refuses to serve exits with this status, after reporting why.
+REFUSED_STATUS = 3
 
 PR_SET_PDEATHSIG = 1
 PR_SET_DUMPABLE = 4
@@ -215,39 +232,83 @@ def thread_count() -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kind", choices=sorted(PACKAGES), required=True)
-    parser.add_argument("--socket", required=True)
+    parser.add_argument(
+        "--tier",
+        action="append",
+        required=True,
+        metavar="KIND:SOCKET",
+        help="a kind of zygote to start and its socket, in chain order (lightest first)",
+    )
     parser.add_argument("--workers", type=int, required=True)
     args = parser.parse_args()
+    tiers = [tuple(tier.split(":", 1)) for tier in args.tier]
+    kinds = [kind for kind, _ in tiers]
+    if kinds != list(PACKAGES)[: len(kinds)]:
+        parser.error(f"the tiers must be a prefix of {list(PACKAGES)}, in order, got {kinds}")
 
-    # Die with the executor (the executor also stops the zygote on shutdown).
+    # Die with the executor (the executor also stops the zygotes on shutdown).
     libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+    zygote(tiers, 0, args.workers)
+
+
+def report(message: dict[str, typing.Any]) -> None:
+    """Prints a line for the executor (one per zygote: ready or refusing)."""
+    print(json.dumps(message), flush=True)
+
+
+def zygote(tiers: list[tuple[str, str]], index: int, workers_count: int) -> typing.NoReturn:
+    """Runs the zygote of tiers[index]: imports its packages, forks the next
+    tier's zygote, then serves jobs on its socket."""
+    kind, socket_path = tiers[index]
     # Adopt the jobs of workers that die, so they're reaped (below). A job
     # left as a zombie would keep its sandbox's pid namespace alive, and
-    # isolate from finishing the run, until isolate's own timeout.
+    # isolate from finishing the run, until isolate's own timeout. (Not
+    # inherited by the next tier's zygote: each sets it.)
     libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
 
     start = time.monotonic()
-    failed = preimport(PACKAGES[args.kind]) + preimport_pytest_plugins()
+    failed = preimport(PACKAGES[kind])
+    if kind == "light":
+        failed += preimport_pytest_plugins()
     # Buffered output would be written again by every forked process.
     sys.stdout.flush()
     sys.stderr.flush()
 
     threads = thread_count()
     if threads != 1:
-        log(f"refusing to serve: {threads} threads after importing (forking would be unsafe)")
-        sys.exit(1)
+        reason = f"{threads} threads after importing (forking would be unsafe)"
+        log(f"{kind}: refusing to serve: {reason}")
+        report({"kind": kind, "ready": False, "error": reason})
+        # The previous tier keeps serving; the next ones never start.
+        os._exit(REFUSED_STATUS)
 
     # Move everything allocated so far out of the garbage collector's reach,
     # so that collections in jobs don't walk (and copy) the inherited objects.
     gc.collect()
     gc.freeze()
 
-    if os.path.exists(args.socket):
-        os.unlink(args.socket)
+    # Fork the next tier now, before this one has a socket or workers to
+    # leak into it. It shares this zygote's memory, so it only adds what it
+    # imports itself.
+    next_tier = 0
+    if index + 1 < len(tiers):
+        parent = os.getpid()
+        next_tier = os.fork()
+        if next_tier == 0:
+            try:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                if os.getppid() != parent:  # the parent died before prctl
+                    os._exit(1)
+                zygote(tiers, index + 1, workers_count)
+            except BaseException:  # noqa: BLE001  # never return into the parent's code
+                traceback.print_exc()
+                os._exit(1)
+
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    listener.bind(args.socket)
-    os.chmod(args.socket, 0o600)
+    listener.bind(socket_path)
+    os.chmod(socket_path, 0o600)
     listener.listen(128)
 
     own_pid_ns = os.open("/proc/self/ns/pid", os.O_RDONLY | os.O_CLOEXEC)
@@ -260,33 +321,39 @@ def main() -> None:
             worker(listener, own_pid_ns, os.getppid())
         workers.add(pid)
 
-    for _ in range(args.workers):
+    for _ in range(workers_count):
         spawn()
 
     with open("/proc/self/status", "r", encoding="ascii") as f:
         vm_size = next((int(line.split()[1]) * 1024 for line in f if line.startswith("VmSize:")), 0)
-    print(
-        json.dumps(
-            {
-                "ready": True,
-                "seconds": round(time.monotonic() - start, 3),
-                "vm_size": vm_size,
-                "failed_imports": failed,
-            }
-        ),
-        flush=True,
+    report(
+        {
+            "kind": kind,
+            "ready": True,
+            "seconds": round(time.monotonic() - start, 3),
+            "vm_size": vm_size,
+            "failed_imports": failed,
+        }
     )
 
     # Restart workers that die. A worker only exits on an unexpected error
     # (or when killed); a short pause keeps a crashing worker from spinning.
-    # Other children are jobs whose worker died: just reap them.
+    # If the next tier's zygote dies, exit too (unless it refused to serve):
+    # the executor then restarts the whole chain. Other children are jobs
+    # whose worker died: just reap them.
     while True:
         pid, status = os.wait()
         if pid in workers:
             workers.discard(pid)
-            log(f"worker {pid} exited (status {status}), restarting it")
+            log(f"{kind}: worker {pid} exited (status {status}), restarting it")
             time.sleep(0.1)
             spawn()
+        elif pid == next_tier and next_tier:
+            if os.waitstatus_to_exitcode(status) == REFUSED_STATUS:
+                next_tier = 0
+                continue
+            log(f"{kind}: the next tier's zygote {pid} exited (status {status}), exiting")
+            os._exit(1)
 
 
 # ---------------------------------------------------------------------------

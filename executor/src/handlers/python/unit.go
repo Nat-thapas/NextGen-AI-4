@@ -136,7 +136,7 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 		"--json-report-omit", "collectors", "log", "traceback", "streams", "warnings", "keywords",
 		"submission_test.py",
 	}
-	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, argv, unitSources(e.data.Submission, set.Cases)...), options)
+	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, argv, true, unitSources(e.data.Submission, set.Cases)...), options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return err
@@ -287,7 +287,7 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, se
 	argv := []string{"-m", "pytest", "-p", "no:cacheprovider", "submission_test.py"}
 	command := append([]string{e.pythonPath, "-IBu"}, argv...)
 	if forkServer {
-		command = e.pythonCommand(&options, argv, e.data.Submission, c.Script)
+		command = e.pythonCommand(&options, argv, true, e.data.Submission, c.Script)
 	}
 	res, err := sandbox.Execute(ctx, command, options)
 	if err != nil {

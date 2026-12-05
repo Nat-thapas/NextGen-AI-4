@@ -3,11 +3,16 @@
 // them, so programs don't pay for starting Python and importing the packages.
 // See docs/FORK_SERVER.md and helpers/python/fork_server.py.
 //
-// There is one fork server per Python version and Kind. Each is supervised:
-// it is restarted when it crashes or stops starting jobs, checked with a probe
-// after every start, and disabled for good (until the executor restarts) when
-// the probe fails or it fails too often. Get returns nil for a fork server
-// that isn't ready, and callers then run programs the normal way.
+// There is one fork server per Python version and Kind. The kinds of a
+// version form a chain of processes started together: each kind's zygote is
+// forked from the previous one's and imports more packages on top, so they
+// share the memory of what they have in common. The chain is supervised: it
+// is restarted when a zygote crashes or a fork server stops starting jobs.
+// Each fork server is checked with a probe after every start, and disabled
+// for good (until the executor restarts) when the probe fails, it refuses to
+// serve, or the chain fails too often. Get returns the lightest ready fork
+// server that has the packages asked for, or nil, and callers then run
+// programs the normal way.
 package forkserver
 
 import (
@@ -32,18 +37,26 @@ import (
 	"nextgen-ai-executor/executor/src/utils/logger"
 )
 
-// Kind is the set of packages a fork server pre-imports (see fork_server.py).
+// Kind is the set of packages a fork server pre-imports (PACKAGES in
+// fork_server.py). Each kind has every package of the kinds before it.
 type Kind string
 
 const (
-	// Light pre-imports pytest only: cheap to fork, for code that doesn't
-	// use the heavy packages.
+	// Base pre-imports nothing beyond the fork server's own standard library
+	// modules: cheapest to fork (~1.1 ms), for stdio code that mentions none
+	// of the packages.
+	Base Kind = "base"
+	// Light adds pytest, its plugins and numpy (~2 ms).
 	Light Kind = "light"
-	// Heavy also pre-imports the scientific packages (numpy, torch, ...).
-	Heavy Kind = "heavy"
+	// Scientific adds pandas, scipy, scikit-learn, opencv and matplotlib
+	// (~5–8 ms).
+	Scientific Kind = "scientific"
+	// Torch adds torch and torchvision (~15 ms).
+	Torch Kind = "torch"
 )
 
-var kinds = []Kind{Light, Heavy}
+// kinds is the chain, lightest first.
+var kinds = []Kind{Base, Light, Scientific, Torch}
 
 // State is the state of a fork server.
 type State string
@@ -75,15 +88,23 @@ type Options struct {
 type Server struct {
 	Version string
 	Kind    Kind
-	python  string
 	socket  string
-	opts    Options
+	chain   *chain
 
 	mu         sync.Mutex
 	state      State
-	reason     string        // why it's disabled
-	restart    chan struct{} // signals the supervisor to restart it
-	notStarted int           // jobs in a row that failed to start
+	reason     string // why it's disabled
+	notStarted int    // jobs in a row that failed to start
+}
+
+// chain is the process that runs a version's fork servers (see the package
+// doc).
+type chain struct {
+	version string
+	python  string
+	opts    Options
+	servers []*Server     // in kinds order
+	restart chan struct{} // signals the supervisor to restart the chain
 }
 
 var (
@@ -123,41 +144,46 @@ func Start(ctx context.Context, opts Options) error {
 	serversMu.Lock()
 	defer serversMu.Unlock()
 	for _, version := range opts.Versions {
+		c := &chain{version: version, python: opts.Python(version), opts: opts, restart: make(chan struct{}, 1)}
 		for _, kind := range kinds {
 			s := &Server{
 				Version: version,
 				Kind:    kind,
-				python:  opts.Python(version),
 				socket:  filepath.Join(opts.Dir, version+"-"+string(kind)+".sock"),
-				opts:    opts,
+				chain:   c,
 				state:   StateStarting,
-				restart: make(chan struct{}, 1),
 			}
 			servers[key(version, kind)] = s
+			c.servers = append(c.servers, s)
 			if setupProblem != "" {
 				s.disable(setupProblem)
-				continue
 			}
-			go s.supervise(ctx, script)
+		}
+		if setupProblem == "" {
+			go c.supervise(ctx, script)
 		}
 	}
 	return nil
 }
 
-// Get returns the fork server for version and kind if it's ready, else nil.
+// Get returns the lightest ready fork server of version that has every
+// package of kind (kind's own, or a heavier one), or nil.
 func Get(version string, kind Kind) sandbox.Injector {
 	serversMu.Lock()
-	s := servers[key(version, kind)]
-	serversMu.Unlock()
-	if s == nil {
-		return nil
+	defer serversMu.Unlock()
+	for _, k := range kinds[slices.Index(kinds, kind):] {
+		s := servers[key(version, k)]
+		if s == nil {
+			continue
+		}
+		s.mu.Lock()
+		ready := s.state == StateReady
+		s.mu.Unlock()
+		if ready {
+			return s
+		}
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state != StateReady {
-		return nil
-	}
-	return s
+	return nil
 }
 
 // States returns the state of every fork server, by version and kind.
@@ -193,34 +219,54 @@ func (s *Server) disable(reason string) {
 		"version", s.Version, "kind", s.Kind, "reason", reason)
 }
 
-// requestRestart asks the supervisor to restart the fork server.
-func (s *Server) requestRestart(reason string) {
+func (s *Server) isDisabled() bool {
 	s.mu.Lock()
-	if s.state == StateReady {
-		s.state = StateRestarting
+	defer s.mu.Unlock()
+	return s.state == StateDisabled
+}
+
+// requestRestart asks the supervisor to restart the fork server's chain.
+func (s *Server) requestRestart(reason string) {
+	for _, other := range s.chain.servers {
+		other.mu.Lock()
+		if other.state == StateReady {
+			other.state = StateRestarting
+		}
+		other.mu.Unlock()
 	}
-	s.mu.Unlock()
-	logger.Logger.Warn("forkserver: restarting", "version", s.Version, "kind", s.Kind, "reason", reason)
+	logger.Logger.Warn("forkserver: restarting the chain", "version", s.Version, "kind", s.Kind, "reason", reason)
 	select {
-	case s.restart <- struct{}{}:
+	case s.chain.restart <- struct{}{}:
 	default:
 	}
 }
 
-// errProbe marks a probe failure, which disables the fork server.
-var errProbe = errors.New("probe failed")
+func (c *chain) setState(state State) {
+	for _, s := range c.servers {
+		s.setState(state)
+	}
+}
 
-func (s *Server) supervise(ctx context.Context, script string) {
+// allDisabled reports whether no fork server of the chain is left to run.
+func (c *chain) allDisabled() bool {
+	for _, s := range c.servers {
+		if !s.isDisabled() {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *chain) supervise(ctx context.Context, script string) {
 	failures := 0
 	for {
-		s.setState(StateStarting)
+		c.setState(StateStarting)
 		started := time.Now()
-		err := s.runOnce(ctx, script)
+		err := c.runOnce(ctx, script)
 		if ctx.Err() != nil {
 			return
 		}
-		if errors.Is(err, errProbe) {
-			s.disable(err.Error())
+		if c.allDisabled() {
 			return
 		}
 		if time.Since(started) > stableAfter {
@@ -228,12 +274,14 @@ func (s *Server) supervise(ctx context.Context, script string) {
 		}
 		failures++
 		if failures >= maxFailures {
-			s.disable(fmt.Sprintf("failed %d times in a row, last: %v", failures, err))
+			for _, s := range c.servers {
+				s.disable(fmt.Sprintf("the chain failed %d times in a row, last: %v", failures, err))
+			}
 			return
 		}
-		s.setState(StateRestarting)
+		c.setState(StateRestarting)
 		backoff := min(time.Second<<(failures-1), maxBackoff)
-		logger.Logger.Warn("forkserver: stopped, restarting", "version", s.Version, "kind", s.Kind, "error", err, "in", backoff)
+		logger.Logger.Warn("forkserver: stopped, restarting", "version", c.version, "error", err, "in", backoff)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
@@ -242,21 +290,33 @@ func (s *Server) supervise(ctx context.Context, script string) {
 	}
 }
 
-// readyMessage is the line a fork server prints when it's ready.
-type readyMessage struct {
+// statusMessage is the line each zygote prints when it's ready, or when it
+// refuses to serve.
+type statusMessage struct {
+	Kind          Kind     `json:"kind"`
 	Ready         bool     `json:"ready"`
+	Error         string   `json:"error"`
 	Seconds       float64  `json:"seconds"`
 	VMSize        int64    `json:"vm_size"`
 	FailedImports []string `json:"failed_imports"`
 }
 
-// runOnce starts the fork server, probes it and serves until it exits, is
-// asked to restart, or ctx is done. It returns why it stopped.
-func (s *Server) runOnce(ctx context.Context, script string) error {
-	args := []string{"-IBu", script, "--kind", string(s.Kind), "--socket", s.socket, "--workers", fmt.Sprint(s.opts.Workers)}
-	cmd := exec.Command(s.python, args...)
-	cmd.Dir = s.opts.Dir
-	for k, v := range s.opts.Env {
+type probeResult struct {
+	server *Server
+	err    error
+}
+
+// runOnce starts the chain, probes each fork server as it gets ready and
+// serves until a zygote exits, a restart is requested, or ctx is done. It
+// returns why it stopped.
+func (c *chain) runOnce(ctx context.Context, script string) error {
+	args := []string{"-IBu", script, "--workers", fmt.Sprint(c.opts.Workers)}
+	for _, s := range c.servers {
+		args = append(args, "--tier", string(s.Kind)+":"+s.socket)
+	}
+	cmd := exec.Command(c.python, args...)
+	cmd.Dir = c.opts.Dir
+	for k, v := range c.opts.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	// Die with the executor. Pdeathsig fires when the thread that started
@@ -286,86 +346,122 @@ func (s *Server) runOnce(ctx context.Context, script string) error {
 	if err := <-startErr; err != nil {
 		return fmt.Errorf("failed to start: %w", err)
 	}
-	kill := func() {
-		// The workers and their jobs are in the zygote's process group.
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	probeCtx, cancelProbes := context.WithCancel(ctx)
 	defer func() {
-		kill()
+		cancelProbes()
+		// The zygotes, their workers and jobs are in the first zygote's
+		// process group.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-exited
 	}()
 
-	go logLines(stderr, s, "")
+	go c.logLines(stderr)
 
-	ready := make(chan readyMessage, 1)
+	statuses := make(chan statusMessage, len(c.servers))
 	go func() {
 		scanner := bufio.NewScanner(stdout)
-		first := true
 		for scanner.Scan() {
-			if first {
-				first = false
-				var msg readyMessage
-				if json.Unmarshal(scanner.Bytes(), &msg) == nil && msg.Ready {
-					ready <- msg
-					continue
-				}
+			var msg statusMessage
+			if json.Unmarshal(scanner.Bytes(), &msg) == nil && msg.Kind != "" {
+				statuses <- msg
+				continue
 			}
-			logger.Logger.Info("forkserver: output", "version", s.Version, "kind", s.Kind, "line", scanner.Text())
+			logger.Logger.Info("forkserver: output", "version", c.version, "line", scanner.Text())
 		}
 		io.Copy(io.Discard, stdout)
 	}()
 
+	byKind := map[Kind]*Server{}
+	for _, s := range c.servers {
+		byKind[s.Kind] = s
+	}
+	pending := map[Kind]bool{} // not yet ready (or refused) and probed
+	for _, s := range c.servers {
+		if !s.isDisabled() {
+			pending[s.Kind] = true
+		}
+	}
+	probes := make(chan probeResult, len(c.servers))
 	timer := time.NewTimer(Config.StartTimeout)
 	defer timer.Stop()
-	select {
-	case msg := <-ready:
-		logger.Logger.Info("forkserver: started", "version", s.Version, "kind", s.Kind,
-			"seconds", msg.Seconds, "vmSize", msg.VMSize, "workers", s.opts.Workers)
-		for _, failure := range msg.FailedImports {
-			logger.Logger.Info("forkserver: package not pre-imported", "version", s.Version, "kind", s.Kind, "error", failure)
-		}
-	case err := <-exited:
-		exited <- err
-		return fmt.Errorf("exited before it was ready: %v", err)
-	case <-timer.C:
-		return fmt.Errorf("not ready after %s", Config.StartTimeout)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-
-	if s.opts.Probe != nil {
-		if err := s.opts.Probe(ctx, s); err != nil {
+	for {
+		select {
+		case msg := <-statuses:
+			s := byKind[msg.Kind]
+			if s == nil {
+				logger.Logger.Warn("forkserver: status of an unknown kind", "version", c.version, "kind", msg.Kind)
+				continue
+			}
+			if !msg.Ready {
+				// The kinds after it are forked from it, so they won't start.
+				for _, other := range c.servers[slices.Index(c.servers, s):] {
+					delete(pending, other.Kind)
+					if !other.isDisabled() {
+						other.disable(fmt.Sprintf("the %s fork server refused to serve: %s", s.Kind, msg.Error))
+					}
+				}
+				if c.allDisabled() {
+					return errors.New("every fork server is disabled")
+				}
+				continue
+			}
+			logger.Logger.Info("forkserver: started", "version", c.version, "kind", s.Kind,
+				"seconds", msg.Seconds, "vmSize", msg.VMSize, "workers", c.opts.Workers)
+			for _, failure := range msg.FailedImports {
+				logger.Logger.Info("forkserver: package not pre-imported", "version", c.version, "kind", s.Kind, "error", failure)
+			}
+			if s.isDisabled() {
+				continue // kept running only for the kinds forked from it
+			}
+			go func() {
+				var err error
+				if c.opts.Probe != nil {
+					err = c.opts.Probe(probeCtx, s)
+				}
+				probes <- probeResult{s, err}
+			}()
+		case r := <-probes:
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("%w: %v", errProbe, err)
+			delete(pending, r.server.Kind)
+			if r.err != nil {
+				r.server.disable(fmt.Sprintf("%v: %v", errProbe, r.err))
+				if c.allDisabled() {
+					return errors.New("every fork server is disabled")
+				}
+				continue
+			}
+			r.server.mu.Lock()
+			r.server.notStarted = 0
+			if r.server.state != StateDisabled {
+				r.server.state = StateReady
+			}
+			r.server.mu.Unlock()
+			logger.Logger.Info("forkserver: ready", "version", c.version, "kind", r.server.Kind)
+		case err := <-exited:
+			exited <- err
+			return fmt.Errorf("exited: %v", err)
+		case <-timer.C:
+			if len(pending) > 0 {
+				return fmt.Errorf("not ready after %s: %v", Config.StartTimeout, slices.Sorted(maps.Keys(pending)))
+			}
+		case <-c.restart:
+			return errors.New("restart requested")
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-	}
-
-	s.mu.Lock()
-	s.notStarted = 0
-	if s.state != StateDisabled {
-		s.state = StateReady
-	}
-	s.mu.Unlock()
-	logger.Logger.Info("forkserver: ready", "version", s.Version, "kind", s.Kind)
-
-	select {
-	case err := <-exited:
-		exited <- err
-		return fmt.Errorf("exited: %v", err)
-	case <-s.restart:
-		return errors.New("restart requested")
-	case <-ctx.Done():
-		return ctx.Err()
 	}
 }
 
-func logLines(r io.Reader, s *Server, _ string) {
+// errProbe marks a probe failure, which disables the fork server.
+var errProbe = errors.New("probe failed")
+
+func (c *chain) logLines(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		logger.Logger.Warn("forkserver: log", "version", s.Version, "kind", s.Kind, "line", scanner.Text())
+		logger.Logger.Warn("forkserver: log", "version", c.version, "line", scanner.Text())
 	}
 	io.Copy(io.Discard, r)
 }

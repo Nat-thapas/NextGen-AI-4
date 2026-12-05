@@ -8,8 +8,8 @@ A **fork server** (or *zygote*) is a long-running Python process that has
 already imported those packages. To run a program, the executor has a process
 forked from it and moved into the program's isolate sandbox. The program
 starts with the packages already loaded, so its `import torch` is just a
-dictionary lookup. Forking costs ~1.5 ms (light fork server) to ~15 ms
-(heavy), against 1–2 s for importing.
+dictionary lookup. Forking costs ~1 ms (base fork server) to ~15 ms
+(torch), against 1–2 s for importing.
 
 Fork servers are used by every isolation level except `extra_high`, which
 always starts a new interpreter and gives the most accurate measurements.
@@ -21,7 +21,7 @@ level runs as it did before fork servers existed: `high` then behaves like
 
 - [Processes](#processes)
 - [Running one program](#running-one-program)
-- [Light and heavy fork servers](#light-and-heavy-fork-servers)
+- [Fork server kinds](#fork-server-kinds)
 - [What the program sees](#what-the-program-sees)
 - [Limits and measurements](#limits-and-measurements)
 - [Security](#security)
@@ -43,7 +43,7 @@ and the startup probe).
 ```mermaid
 flowchart TB
     exec["Go executor (root)"]
-    subgraph fs ["Fork server: one per Python version and kind (light, heavy)"]
+    subgraph fs ["Fork server: one per Python version and kind (base, light, scientific, torch)"]
         zygote["zygote<br/>imports the packages, then only<br/>restarts workers and reaps orphans"]
         w1["worker 1"]
         w2["worker 2"]
@@ -58,23 +58,28 @@ flowchart TB
         job["job: the program<br/>(sandbox user)"]
         proxy --> anchor
     end
-    exec -- "starts, supervises" --> zygote
+    exec -- "starts (base), supervises" --> zygote
+    zygote -- "fork (next kind's zygote)" --> zygote
     exec -- "isolate --run" --> proxy
     w1 -- "fork into the box's pid namespace" --> job
     exec -. "unix socket per job:<br/>job + the box's fds" .-> w1
     anchor -. "the box's fds<br/>(stdin socket)" .-> exec
 ```
 
-- The **zygote** is started by the executor, imports its packages, freezes
-  the garbage collector (`gc.freeze()`), opens a listening Unix socket and
-  forks the workers. It never runs a job, so it stays in the same state for
-  its whole life. It only restarts workers that die and reaps jobs whose
-  worker died (it is their *child subreaper*).
+- The **zygotes** form a chain, one per kind (see
+  [Fork server kinds](#fork-server-kinds)). The executor starts the base
+  one. Each imports its packages, freezes the garbage collector
+  (`gc.freeze()`), forks the next kind's zygote, then opens a listening Unix
+  socket and forks the workers. The next zygote starts with everything the
+  previous one imported, shared copy-on-write, and imports its own packages
+  on top. A zygote never runs a job, so it stays in the same state for its
+  whole life. It only restarts workers that die and reaps jobs whose worker
+  died (it is their *child subreaper*).
 - **Workers** share the zygote's memory copy-on-write: 16 workers of the
-  heavy fork server add ~1 MiB each to its ~480 MiB. Each runs one job at a
+  torch fork server add ~1 MiB each to its ~420 MiB. Each runs one job at a
   time. Having one worker per box lets forks run in parallel: forking a large
   process takes ~15 ms of copying page tables, paid by the process that forks.
-  With a single forking process the heavy fork server could start only
+  With a single forking process the torch fork server could start only
   ~60 jobs per second.
 - The **anchor** is what isolate actually runs in the box, in place of the
   program: `helpers/anchor/anchor.c`, a static binary that starts in
@@ -149,33 +154,60 @@ Details:
   same box with another `isolate --run`. A job that fails *after* it may have
   started gets `IE`, like any other sandbox failure.
 
-## Light and heavy fork servers
+## Fork server kinds
 
 Forking costs time proportional to the memory a process has mapped, and a
 forked program's reported memory includes everything it inherited. So there
-are two fork servers per Python version:
+are four fork servers per Python version, each with everything the previous
+one has plus more:
 
 | Kind | Pre-imports | RSS | Fork + exit of a trivial job |
 |---|---|---|---|
-| light | pytest, its built-in and installed plugins, and the stdlib modules they use | ~30 MiB | ~1.5 ms |
-| heavy | the above plus numpy, pandas, scipy, scikit-learn, opencv, matplotlib, torch, torchvision and their common submodules | ~480 MiB | ~15 ms |
+| base | only the standard library modules the fork server itself uses | ~15 MiB | ~1 ms |
+| light | the above plus pytest, its built-in and installed plugins, the stdlib modules they use, and numpy | ~45 MiB | ~2 ms |
+| scientific | the above plus pandas, scipy, scikit-learn, opencv, matplotlib and their common submodules | ~210 MiB | ~5–8 ms |
+| torch | the above plus torch, torchvision and their common submodules | ~420 MiB | ~15 ms |
 
-The full lists are `LIGHT_PACKAGES` and `HEAVY_PACKAGES` in
-`fork_server.py`, plus pytest's plugins (`preimport_pytest_plugins`: its
-`default_plugins` and the `pytest11` entry points, so new plugins are picked
-up). `import pytest` alone doesn't import those plugins: every `pytest.main`
-would, which took ~0.1 s of CPU time per unit test. A package that fails to
-import is skipped and logged at startup.
+They form a chain of processes (see [Processes](#processes)): each zygote is
+forked from the previous one after its imports. So they share the memory of
+what they have in common, and the four together take ~600 MiB (PSS, with
+their workers), against ~545 MiB for the two independent light and heavy
+fork servers there were before.
 
-The executor picks the heavy fork server when the submission or a test script
-contains one of the heavy packages' names as a word (`heavyImport` in
-`src/handlers/python/forkserver.go`). The check is deliberately loose:
+The kinds are chosen for two kinds of load:
 
-- A false match (e.g. a comment mentioning numpy) only costs a more expensive
+- **Many trivial stdio cases** (algorithm problems, many users): they run in
+  the base fork server, where a fork costs about half as much as with pytest
+  and numpy loaded. That matters when the program itself runs for a few
+  milliseconds, especially in `medium`, where the batch runner forks every
+  case.
+- **Fewer, heavier cases** (data science and machine learning problems):
+  numpy is in the light fork server, as it adds only ~6 MiB and ~0.3 ms per
+  fork, and unit tests always start from at least the light one, since
+  pytest is needed anyway and costs ~0.04 s of CPU time per test. Code using
+  the scientific packages or torch forks from larger processes, but saves
+  their imports (0.1–2 s) instead.
+
+The base kind imports nothing more than `fork_server.py` itself. The other
+lists are `LIGHT_PACKAGES`, `SCIENTIFIC_PACKAGES` and
+`TORCH_PACKAGES` in `fork_server.py`, plus pytest's plugins
+(`preimport_pytest_plugins`: its `default_plugins` and the `pytest11` entry
+points, so new plugins are picked up). `import pytest` alone doesn't import
+those plugins: every `pytest.main` would, which took ~0.1 s of CPU time per
+unit test. A package that fails to import is skipped and logged at startup.
+
+The executor picks the lightest kind that has every package the submission
+and the test scripts mention: torch when one of them contains `torch` or
+`torchvision` as a word, scientific for `pandas`, `scipy`, `sklearn`, `cv2`
+or `matplotlib`, light for `numpy` and for every unit test set, base
+otherwise (`forkServerKind` in `src/handlers/python/forkserver.go`). If that kind isn't ready, a heavier one
+that is ready is used. The check is deliberately loose:
+
+- A false match (e.g. a comment mentioning torch) only costs a more expensive
   fork.
-- Code that imports a heavy package in a way the check doesn't see (e.g.
+- Code that imports a package in a way the check doesn't see (e.g.
   `__import__("tor" + "ch")`, or code read from stdin) still works. It runs in
-  the light fork server and imports the package itself, as without fork
+  a lighter fork server and imports the package itself, as without fork
   servers.
 
 ## What the program sees
@@ -232,15 +264,18 @@ Measurements come from the job's `wait4` resource usage:
 - **`time`** doesn't include importing the pre-imported packages, so it is
   lower than in `extra_high` for code that uses them. It does include
   copy-on-write page faults and the job's exit: tearing down the inherited
-  address space costs ~10 ms of CPU time in a heavy job, ~1 ms in a light one.
+  address space costs ~10 ms of CPU time in a torch job, ~1 ms in a base or
+  light one.
 - **`memory`** (peak RSS) includes the inherited pages the job touched or
-  that were resident when it was forked: ~27–29 MiB for a trivial light job,
-  ~360–380 MiB for a heavy one. It says little about what the program itself
-  used.
+  that were resident when it was forked: ~13 MiB for a trivial base job,
+  ~32–35 MiB for a light one,
+  ~150–160 MiB for a scientific one and ~360–380 MiB for a torch one. It says
+  little about what the program itself used.
 - **The memory limit** is an address-space limit, and the inherited address
-  space counts: the heavy fork server has ~1.2 GiB mapped, which leaves
-  ~0.8 GiB of the default 2 GiB limit for the program. Code that needs more
-  must raise its limit.
+  space counts: the fork servers have ~0.02 GiB (base), ~0.1 GiB (light), ~0.6 GiB
+  (scientific) and ~1.2 GiB (torch) mapped. Code using torch has ~0.8 GiB of
+  the default 2 GiB limit left for itself, and must raise its limit if it
+  needs more.
 
 Use `extra_high` when `time` and `memory` must be accurate.
 
@@ -301,8 +336,9 @@ job's process, and other jobs run as other users in other namespaces.
 
 ## Supervision and fallback
 
-`src/forkserver` starts the fork servers in the background at startup (the
-executor serves requests meanwhile, without them) and supervises each one:
+`src/forkserver` starts each Python version's chain of fork servers in the
+background at startup (the executor serves requests meanwhile, without them)
+and supervises it. Each fork server has its own state:
 
 ```mermaid
 stateDiagram-v2
@@ -326,12 +362,21 @@ stateDiagram-v2
   startup without starting them (`setns` needs `CAP_SYS_ADMIN`). This is the case for a
   local setup with setuid isolate: everything works, just without fork
   servers.
-- **A worker that dies** is restarted by the zygote. Its job, if any, gets
+- **Restarts are for the whole chain:** when any zygote dies, or any fork
+  server fails to start 3 jobs in a row, all of them become `restarting` and
+  start again together. The chain takes ~4 s to be ready again (base and light after
+  ~0.2 s). The failure count is the chain's too, so 5 failures in a row
+  disable them all.
+- **A zygote that refuses to serve** (more than one thread after importing,
+  which would make forking unsafe) is disabled with the kinds forked from it,
+  without affecting the lighter ones.
+- **A worker that dies** is restarted by its zygote. Its job, if any, gets
   `IE`, and is killed when its run ends.
-- **The zygote dying** kills its workers (`PR_SET_PDEATHSIG`). Their jobs get
-  `IE`, and the supervisor restarts the fork server.
+- **A zygote dying** kills its workers and the next kind's zygote
+  (`PR_SET_PDEATHSIG`), and the previous kind's zygote exits when it sees it
+  die. Their jobs get `IE`, and the supervisor restarts the chain.
 - `GET /health` shows each fork server's state:
-  `{"status": "ok", "fork_servers": {"3.13": {"light": "ready", "heavy": "ready"}}}`.
+  `{"status": "ok", "fork_servers": {"3.13": {"base": "ready", "light": "ready", "scientific": "ready", "torch": "ready"}}}`.
 - Logs: `forkserver: ...` messages (start time, packages that failed to
   import, restarts, why it was disabled) and the fork server's own output.
 
@@ -351,12 +396,14 @@ stateDiagram-v2
   re-parented to PID 1. The executor doesn't reap processes it didn't start,
   and a job left as a zombie keeps its box's pid namespace, and isolate,
   from finishing the run until isolate's own timeout.
-- **Memory.** One light (~30 MiB) and one heavy (~480 MiB) fork server per
+- **Memory.** One chain of base, light, scientific and torch fork servers (~600 MiB in all) per
   Python version, with workers sharing their memory. Jobs then use what they
   allocate themselves, plus the pages they modify.
-- **Startup.** The heavy fork server takes ~5 s of CPU time to import its
-  packages (`PYTHON_FORK_SERVER_START_TIMEOUT`, default 120 s, bounds it).
-  Requests are served meanwhile, without it.
+- **Startup.** The fork servers become ready one after the other: base and light after
+  ~0.2 s, scientific ~1.3 s later, torch ~2.2 s after that.
+  `PYTHON_FORK_SERVER_START_TIMEOUT` (default 120 s) bounds how long the
+  whole chain may take. Requests are served meanwhile, by the lightest ready
+  fork server that has their packages, or without one.
 - **Configuration.** `PYTHON_FORK_SERVER` (`on`/`off`),
   `PYTHON_FORK_SERVER_SCRIPT`, `PYTHON_FORK_SERVER_ANCHOR`,
   `PYTHON_FORK_SERVER_START_TIMEOUT`. See the
@@ -367,7 +414,7 @@ stateDiagram-v2
 ## Performance
 
 Measured with the [benchmark](../README.md#benchmarking)
-(`-config off:EXECUTOR_FORK_SERVER=off -config on`; the run is
+(`-scale 2 -config off:EXECUTOR_FORK_SERVER=off -config on`; the run is
 `bench/results/docs.json`):
 the Docker image on a 24-thread machine (Ryzen 9 3900X, WSL2),
 `CONCURRENT_EXEC_LIMIT=16`, with fork servers off (the behaviour before they
@@ -382,33 +429,35 @@ that each send their next request as soon as the previous one returns:
 
 | Set | Level | Requests/s, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| simple stdio | `medium` | 225 → 236 | 0.002 → 0.003 s | 9 → 27 MiB |
-| | `high` | 61 → 67 | 0.016 → 0.007 s | 9 → 27 MiB |
-| | `extra_high` | 61 → 61 | 0.016 → 0.016 s | 9 → 9 MiB |
-| complex stdio | `medium` | 2.2 → 29.1 | 1.41 → 0.063 s | 254 → 380 MiB |
-| | `high` | 0.7 → 20.3 | 3.61 → 0.13 s | 308 → 381 MiB |
-| | `extra_high` | 0.8 → 0.8 | 3.59 → 3.58 s | 308 → 308 MiB |
-| simple unit | `low` | 45 → 139 | — | 34 → 29 MiB |
-| | `medium` | 18.9 → 22.9 | 0.095 → 0.096 s | 27 → 29 MiB |
-| | `high` | 5.0 → 20.1 | 0.31 → 0.066 s | 33 → 29 MiB |
-| | `extra_high` | 5.0 → 5.0 | 0.31 → 0.31 s | 33 → 33 MiB |
-| complex unit | `low` | 2.4 → 26.8 | 0.19 → 0.026 s | 318 → 382 MiB |
-| | `medium` | 1.8 → 18.8 | 1.75 → 0.15 s | 262 → 382 MiB |
-| | `high` | 0.7 → 13.9 | 4.51 → 0.20 s | 317 → 382 MiB |
-| | `extra_high` | 0.7 → 0.7 | 4.47 → 4.46 s | 318 → 318 MiB |
+| simple stdio | `medium` | 231 → 275 | 0.001 → 0.002 s | 9 → 13 MiB |
+| | `high` | 60 → 68 | 0.016 → 0.007 s | 9 → 13 MiB |
+| | `extra_high` | 61 → 60 | 0.016 → 0.016 s | 9 → 9 MiB |
+| complex stdio | `medium` | 2.3 → 27.8 | 1.43 → 0.064 s | 254 → 380 MiB |
+| | `high` | 0.8 → 19.5 | 3.69 → 0.13 s | 309 → 381 MiB |
+| | `extra_high` | 0.8 → 0.8 | 3.83 → 3.64 s | 309 → 309 MiB |
+| simple unit | `low` | 44 → 135 | — | 34 → 35 MiB |
+| | `medium` | 18.6 → 21.6 | 0.096 → 0.100 s | 27 → 35 MiB |
+| | `high` | 4.7 → 19.5 | 0.32 → 0.067 s | 33 → 35 MiB |
+| | `extra_high` | 4.8 → 4.8 | 0.32 → 0.32 s | 33 → 33 MiB |
+| complex unit | `low` | 2.4 → 26.7 | 0.20 → 0.026 s | 317 → 382 MiB |
+| | `medium` | 1.7 → 18.7 | 1.85 → 0.15 s | 263 → 382 MiB |
+| | `high` | 0.6 → 14.1 | 4.61 → 0.20 s | 318 → 383 MiB |
+| | `extra_high` | 0.6 → 0.6 | 4.55 → 4.56 s | 318 → 318 MiB |
 
 (In unit `low`, `time` is pytest's wall-clock duration of each test, not
 CPU time.)
 
 - `extra_high` doesn't change (it never uses fork servers), which shows the
   measurements are comparable.
-- **Code that imports nothing heavy gets a bit faster.** It runs in the light
-  fork server: the anchor and a ~1.5 ms fork replace starting an interpreter.
+- **Code that imports nothing heavy gets faster.** Stdio code runs in the
+  base fork server (unit tests in the light one): the anchor and a ~1 ms fork
+  replace starting an interpreter. In `medium`, simple stdio sets get ~20 %
+  more throughput, as the batch runner also starts without an interpreter.
   In unit sets it doesn't pay for importing pytest and its plugins either.
 - **Code using torch gets 10–30× more throughput** in `low`, `medium` and
   `high`, mostly from not importing torch in every case (CPU time per case
-  drops from 1.4–4.5 s to 0.03–0.20 s). Without fork servers, CPU time per
-  case goes *up* with load (3.6 s, against 1.2 s for a case importing torch
+  drops from 1.4–4.6 s to 0.03–0.20 s). Without fork servers, CPU time per
+  case goes *up* with load (3.7 s, against 1.2 s for a case importing torch
   on an idle machine, below): with every box importing torch at once, the
   cores are saturated.
 - **Unit tests cost more than stdio cases** even when trivial: `medium` and
@@ -421,41 +470,46 @@ CPU time.)
   simple runs keep 32 × 10 cases in flight for 16 boxes, the complex ones
   8 × 5, so simple requests mostly wait in the queue.
 
-**Response time.** One request at a time on an idle executor (median of 5–20
+**Response time.** One request at a time on an idle executor (median of 6–20
 requests):
 
 | Request | Level | Response time, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| 1 trivial stdio case | `medium` | 0.033 → 0.020 s | 0.001 → 0.002 s | 9 → 27 MiB |
-| | `high` | 0.017 → 0.013 s | 0.010 → 0.004 s | 9 → 27 MiB |
-| | `extra_high` | 0.017 → 0.017 s | 0.010 → 0.010 s | 9 → 9 MiB |
-| 1 trivial unit test | `low` | 0.19 → 0.056 s | — | 34 → 29 MiB |
-| | `medium` | 0.17 → 0.061 s | 0.039 → 0.039 s | 27 → 29 MiB |
-| | `high` | 0.18 → 0.049 s | 0.17 → 0.039 s | 33 → 29 MiB |
-| | `extra_high` | 0.18 → 0.18 s | 0.18 → 0.17 s | 33 → 33 MiB |
-| 1 case importing torch | `extra_high` | 1.17 → 1.17 s | 1.17 → 1.16 s | 222 → 222 MiB |
-| 64 cases importing numpy | `medium` | 0.12 → 0.65 s | 0.001 → 0.013 s | 17 → 359 MiB |
-| 64 cases importing pandas | `medium` | 0.31 → 0.64 s | 0.003 → 0.012 s | 48 → 359 MiB |
-| 64 cases importing sklearn | `medium` | 0.93 → 0.64 s | 0.005 → 0.012 s | 97 → 359 MiB |
-| 64 cases importing torch | `medium` | 1.17 → 0.66 s | 0.005 → 0.012 s | 151 → 359 MiB |
-| 256 trivial cases | `high` | 0.44 → 0.40 s | 0.015 → 0.007 s | 9 → 27 MiB |
-| 4 sets of 256 trivial cases | `medium` | 0.19 → 0.29 s | 0.001 → 0.003 s | 9 → 27 MiB |
-| 64 trivial cases | `medium` | 0.070 → 0.077 s | 0.001 → 0.002 s | 9 → 27 MiB |
+| 1 trivial stdio case | `medium` | 0.034 → 0.020 s | 0.001 → 0.001 s | 9 → 13 MiB |
+| | `high` | 0.017 → 0.013 s | 0.010 → 0.004 s | 9 → 13 MiB |
+| | `extra_high` | 0.018 → 0.018 s | 0.010 → 0.011 s | 9 → 9 MiB |
+| 1 trivial unit test | `low` | 0.19 → 0.058 s | — | 34 → 35 MiB |
+| | `medium` | 0.18 → 0.064 s | 0.040 → 0.041 s | 27 → 35 MiB |
+| | `high` | 0.19 → 0.051 s | 0.18 → 0.042 s | 33 → 35 MiB |
+| | `extra_high` | 0.19 → 0.19 s | 0.18 → 0.18 s | 33 → 33 MiB |
+| 1 case importing torch | `extra_high` | 1.20 → 1.21 s | 1.18 → 1.19 s | 222 → 222 MiB |
+| 64 cases importing numpy | `medium` | 0.12 → 0.087 s | 0.001 → 0.002 s | 17 → 32 MiB |
+| 64 cases importing pandas | `medium` | 0.33 → 0.34 s | 0.003 → 0.007 s | 48 → 153 MiB |
+| 64 cases importing sklearn | `medium` | 0.96 → 0.33 s | 0.005 → 0.007 s | 97 → 153 MiB |
+| 64 cases importing torch | `medium` | 1.19 → 0.72 s | 0.005 → 0.012 s | 151 → 359 MiB |
+| 256 trivial cases | `high` | 0.44 → 0.39 s | 0.016 → 0.007 s | 9 → 13 MiB |
+| 4 sets of 256 trivial cases | `medium` | 0.21 → 0.23 s | 0.001 → 0.002 s | 9 → 13 MiB |
+| 64 trivial cases | `medium` | 0.070 → 0.063 s | 0.001 → 0.001 s | 9 → 13 MiB |
 
 - **A single trivial request is faster at every level but `extra_high`**,
   and a trivial unit test 3–4× faster.
-- **Large `medium` batches get slower.** The batch runner, forked from a fork
-  server, forks every case itself, one after the other, and forking costs
-  time proportional to its mapped memory. From the heavy fork server
-  (~10 ms per fork), a 64-case batch takes ~0.65 s whatever it imports:
-  faster than importing sklearn or torch once (0.9–1.2 s), but 5× slower for
-  numpy, whose import is cheaper than the forks. From the light one, 1024
-  trivial cases take 0.29 s instead of 0.19 s.
+- **Large `medium` batches pay for forking every case.** The batch runner,
+  forked from a fork server, forks every case itself, one after the other,
+  and forking costs time proportional to the memory it inherited. From the
+  torch fork server (~10 ms per fork) a 64-case batch takes ~0.7 s, faster
+  than importing torch once (1.2 s). From the scientific one it takes
+  ~0.33 s, the same as importing pandas without fork servers and 3× faster
+  for scikit-learn. From the light one, numpy batches are faster than
+  without fork servers. From the base one, trivial batches are about as fast
+  as without fork servers (1024 cases: 0.23 s instead of 0.21 s). (With the
+  earlier light and heavy fork servers, every batch that mentioned numpy
+  took ~0.65 s.)
 
-Run-to-run noise between identical runs is within ±4 % for most scenarios.
-It's larger for complex `medium` sets without fork servers (up to ±35 %:
+Run-to-run noise between identical runs is within ±4 % for most scenarios,
+at the default length or this one. It's larger for complex `medium` sets without fork servers (up to ±35 %:
 each request's batch runner imports torch while the others compete for the
-CPU) and for the 64-case `medium` batches with fork servers (±10 %).
+CPU), for the 64-case `medium` batches with fork servers (±10 %), and,
+at the default length, for the latency scenarios with 3 requests (±10 %).
 
 ## isolate behaviour this relies on
 

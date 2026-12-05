@@ -30,7 +30,7 @@ func (e *execution) runStdioCase(ctx context.Context, setIdx int, caseIdx int, s
 	argv := []string{"submission.py"}
 	command := append([]string{e.pythonPath, "-IBu"}, argv...)
 	if forkServer {
-		command = e.pythonCommand(&options, argv, e.data.Submission)
+		command = e.pythonCommand(&options, argv, false, e.data.Submission)
 	}
 	res, err := sandbox.Execute(ctx, command, options)
 	if err != nil {

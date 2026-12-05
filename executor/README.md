@@ -188,7 +188,7 @@ precedence. All values are read **once at startup**.
 | `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit); also pre-imports packages for low-isolation unit sets. |
 | `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
-| `PYTHON_FORK_SERVER` | `on` | `on` or `off`: whether to start [fork servers](docs/FORK_SERVER.md) (a light and a heavy one per Python version). They need the executor to run as root; otherwise they turn themselves off and programs start a new interpreter. Any other value aborts startup. |
+| `PYTHON_FORK_SERVER` | `on` | `on` or `off`: whether to start [fork servers](docs/FORK_SERVER.md) (base, light, scientific and torch, per Python version). They need the executor to run as root; otherwise they turn themselves off and programs start a new interpreter. Any other value aborts startup. |
 | `PYTHON_FORK_SERVER_SCRIPT` | `./helpers/python/fork_server.py` | The fork server. |
 | `PYTHON_FORK_SERVER_ANCHOR` | `/usr/local/libexec/nextgen-executor/anchor` | The fork servers' anchor, built from `helpers/anchor/anchor.c` (`gcc -static -O2 -o anchor helpers/anchor/anchor.c`; the Docker image does this). It runs inside the sandbox, so it must be in a directory visible there, such as under `/usr`. If it's missing, the fork servers turn themselves off. |
 | `PYTHON_FORK_SERVER_START_TIMEOUT` | `120s` | How long a fork server may take to import its packages and become ready before it's restarted. |
@@ -302,8 +302,8 @@ cache into the sandbox, one mount per file and case.
 - Nothing is copied into the box root, so input files don't use box (tmpfs)
   space, and all sandboxes share one copy in the page cache.
 - Setting up the mounts costs about 0.05 ms per file per case: a 64-case
-  `medium` batch with 32 files per case takes about 0.11 s longer (0.18 s
-  instead of 0.07 s, see [Benchmarking](#benchmarking)).
+  `medium` batch with 32 files per case takes about 0.11 s longer (0.17 s
+  instead of 0.063 s, see [Benchmarking](#benchmarking)).
 - A program can't modify, replace, rename or delete an input file, or make it
   writable. Writing fails (`PermissionError`, or `OSError` with `EROFS` when
   opening with `"w"`, which truncates), and `chmod`, `unlink`,
@@ -484,6 +484,7 @@ go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off -config on -markdow
 go run ./bench -list                      # list the scenarios
 go run ./bench -run 'simple|single'       # only matching scenarios
 go run ./bench -scale 0.3                 # shorter runs, for a quick check
+go run ./bench -scale 2                   # longer runs, for the docs or small differences
 go run ./bench -report /tmp/after.json -markdown   # re-print saved results, as Markdown tables
 ```
 
@@ -507,15 +508,16 @@ Where it runs:
   records the median round trip of `GET /health` to tell how much.
 
 Run it from the repository root, and don't run anything else on the
-executor's machine meanwhile. A full run takes about 8 minutes per
-configuration.
+executor's machine meanwhile. A full run takes about 4 minutes per
+configuration, a third of it in the `extra_high` complex throughput
+scenarios, whose requests take ~11 s each.
 
 Two suites (`-suite`):
 
 | Suite | How | Scenarios |
 |---|---|---|
-| `throughput` | Closed loop: a fixed number of clients, each sending its next request as soon as the previous one returns. It warms up (2–5 s, and until every client has had a response), then counts the requests that complete in a 10–20 s window (longer if fewer than 2 per client completed). | Each level, for four sets: **simple** (a two-sum, 10 cases per request, 32 clients) and **complex** (a small torch training loop, 5 cases, 8 clients), as stdio and as unit tests. |
-| `latency` | One request at a time on an idle executor, after a warmup request: 5–20 requests, the median is reported. | One trivial case or test at each level (the fixed cost of a request); one `extra_high` case importing each scientific package (its import time); a 64-case `medium` batch importing numpy, pandas, sklearn or torch; 256 trivial `high` cases; 4 × 256 trivial `medium` cases; 64 `high` cases writing 5 MiB; 64 trivial `medium` cases without and with 32 input files each (the cost of the mounts). |
+| `throughput` | Closed loop: a fixed number of clients, each sending its next request as soon as the previous one returns. It warms up (1–3 s, and until every client has had a response), then counts the requests that complete in a 5–10 s window (longer if fewer than 1 per client completed). | Each level, for four sets: **simple** (a two-sum, 10 cases per request, 32 clients) and **complex** (a small torch training loop, 5 cases, 8 clients), as stdio and as unit tests. |
+| `latency` | One request at a time on an idle executor, after a warmup request: 3–10 requests, the median is reported. | One trivial case or test at each level (the fixed cost of a request); one `extra_high` case importing each scientific package (its import time); a 64-case `medium` batch importing numpy, pandas, sklearn or torch; 256 trivial `high` cases; 4 × 256 trivial `medium` cases; 64 `high` cases writing 5 MiB; 64 trivial `medium` cases without and with 32 input files each (the cost of the mounts). |
 
 To compare two versions:
 
@@ -524,18 +526,24 @@ To compare two versions:
   version, the scale, a run's configuration or the `/health` round trip
   differ. Runs are matched by label (`-label` or `-config`), or a single run
   with a single run.
-- Identical runs differ by up to ±4 % for most scenarios, more for a few
-  (see [docs/FORK_SERVER.md § Performance](docs/FORK_SERVER.md#performance)).
-  Treat smaller differences as no change, and rerun the scenarios that
-  matter with `-run` to confirm a change.
+- Identical runs differ by up to ±4 % for most scenarios. The latency
+  scenarios with 3 requests (the imports and the large batches) differ by up
+  to ±10 %, as do the 64-case `medium` batches at any length (see
+  [docs/FORK_SERVER.md § Performance](docs/FORK_SERVER.md#performance)).
+  Halving the default length (from the earlier 8 minutes) didn't make the
+  throughput scenarios noisier. Treat smaller differences as no change, and
+  rerun the scenarios that matter with `-run` (and `-scale 2` or more) to
+  confirm a change. For a small difference, alternate the two versions
+  (A, B, A, B) rather than comparing with an old baseline: these scenarios
+  drift by more than their noise between runs hours apart.
 - `cpu/case` and `mem/case` are the executor's own `time` and `memory`,
   averaged over the cases. In unit `low`, `time` is pytest's wall-clock
   duration of each test, and `memory` is the peak of the whole run.
 
 `bench/results/docs.json` is the run behind the numbers in the docs, made
-with `go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off -config on
--out bench/results/docs.json` (the default configuration is `on`; the `off`
-run is for the comparison in docs/FORK_SERVER.md).
+with `go run ./bench -compose -scale 2 -config off:EXECUTOR_FORK_SERVER=off
+-config on -out bench/results/docs.json` (the default configuration is `on`;
+the `off` run is for the comparison in docs/FORK_SERVER.md).
 `go run ./bench -report bench/results/docs.json -markdown` prints it as
 Markdown tables. When you refresh the docs' numbers, replace it with the new
 run. Changing a scenario makes old results incomparable with new ones, so
@@ -550,8 +558,8 @@ refresh the docs then too.
   (`fork_servers`, see
   [docs/FORK_SERVER.md](docs/FORK_SERVER.md#supervision-and-fallback)). It
   never needs an API key.
-- **Fork servers.** One light (~30 MiB) and one heavy (~480 MiB) per Python
-  version. The heavy one takes ~5 s of CPU time to start, in the background.
+- **Fork servers.** A chain of four per Python version (base, light,
+  scientific, torch), ~600 MiB in all. They take ~4 s to start, in the background.
   Restart the executor after upgrading Python packages. In a container, run an
   init as PID 1 (`init: true`, as in `docker-compose.yml`): it reaps the jobs
   of a fork server that dies.

@@ -311,7 +311,7 @@ func forkServersReady(t testing.TB, s *server) bool {
 		fatalf(t, "decode /health: %v", err)
 	}
 	kinds := health.ForkServers[pythonVersion]
-	return len(kinds) > 0 && kinds["light"] == "ready" && kinds["heavy"] == "ready"
+	return len(kinds) > 0 && kinds["base"] == "ready" && kinds["light"] == "ready" && kinds["scientific"] == "ready" && kinds["torch"] == "ready"
 }
 
 func pyBool(b bool) string {

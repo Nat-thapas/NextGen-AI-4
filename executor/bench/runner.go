@@ -279,7 +279,7 @@ func quantile(xs []float64, q float64) float64 {
 // The warmup lasts s.Warmup and until every client has completed a request,
 // so the clients are out of step with each other and the executor is in a
 // steady state. The measurement window then lasts s.Duration, extended until
-// at least 2 × s.Clients requests completed in it (at most 5 × s.Duration),
+// at least s.Clients requests completed in it (at most 5 × s.Duration),
 // so slow scenarios still get enough samples. Only requests that complete
 // inside the window count. Requests still running at its end are waited for,
 // so they don't overlap the next scenario, but not counted.
@@ -288,7 +288,7 @@ func (c *client) runThroughput(s *Scenario, scale float64) *Result {
 	body, _ := json.Marshal(s.body)
 	warmup := time.Duration(float64(s.Warmup) * scale)
 	window := time.Duration(float64(s.Duration) * scale)
-	minRequests := 2 * s.Clients
+	minRequests := s.Clients
 	start := time.Now()
 
 	var mu sync.Mutex

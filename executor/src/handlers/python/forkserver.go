@@ -17,29 +17,44 @@ import (
 // extra_high, programs are forked from a process with packages pre-imported
 // instead of starting a new interpreter, when a fork server is ready.
 
-// heavyImport matches code that may import one of the packages only the heavy
-// fork server pre-imports (keep in sync with HEAVY_PACKAGES in
-// helpers/python/fork_server.py). It's deliberately loose: a false match only
-// costs a more expensive fork, and code that imports a package in a way it
-// doesn't match (e.g. __import__("tor" + "ch")) still works, it just imports
-// the package itself.
-var heavyImport = regexp.MustCompile(`\b(?:numpy|pandas|scipy|sklearn|cv2|matplotlib|torch|torchvision)\b`)
+// Patterns that match code that may import a package only the scientific or
+// torch fork servers pre-import (keep in sync with SCIENTIFIC_PACKAGES and
+// TORCH_PACKAGES in helpers/python/fork_server.py), or numpy, which only the
+// base one lacks. They're deliberately loose: a false match only costs a more expensive
+// fork, and code that imports a package in a way they don't match (e.g.
+// __import__("tor" + "ch")) still works, it just imports the package itself.
+var (
+	numpyImport      = regexp.MustCompile(`\bnumpy\b`)
+	torchImport      = regexp.MustCompile(`\b(?:torch|torchvision)\b`)
+	scientificImport = regexp.MustCompile(`\b(?:pandas|scipy|sklearn|cv2|matplotlib)\b`)
+)
 
-// forkServerKind returns the fork server for code made of sources.
-func forkServerKind(sources ...string) forkserver.Kind {
+// forkServerKind returns the lightest fork server kind that pre-imports every
+// package code made of sources may import: at least light for unit tests
+// (pytest), else base.
+func forkServerKind(unit bool, sources ...string) forkserver.Kind {
+	kind := forkserver.Base
+	if unit {
+		kind = forkserver.Light
+	}
 	for _, source := range sources {
-		if heavyImport.MatchString(source) {
-			return forkserver.Heavy
+		if torchImport.MatchString(source) {
+			return forkserver.Torch
+		}
+		if scientificImport.MatchString(source) {
+			kind = forkserver.Scientific
+		} else if kind == forkserver.Base && numpyImport.MatchString(source) {
+			kind = forkserver.Light
 		}
 	}
-	return forkserver.Light
+	return kind
 }
 
 // pythonCommand returns the command that runs `python -IBu argv...`, and sets
 // options up to run argv with a fork server instead, if one is ready for the
-// code made of sources.
-func (e *execution) pythonCommand(options *sandbox.ExecOptions, argv []string, sources ...string) []string {
-	if injector := forkserver.Get(e.data.Version, forkServerKind(sources...)); injector != nil {
+// code made of sources (unit: unit tests, run with pytest).
+func (e *execution) pythonCommand(options *sandbox.ExecOptions, argv []string, unit bool, sources ...string) []string {
+	if injector := forkserver.Get(e.data.Version, forkServerKind(unit, sources...)); injector != nil {
 		options.Injector = injector
 		options.InjectArgv = argv
 	}
@@ -60,13 +75,13 @@ for key in ("CapPrm", "CapEff", "CapAmb"):
     check(int(status[key], 16) == 0, key + " is not empty")
 check(status["NoNewPrivs"].strip() == "1", "no_new_privs is not set")
 check(os.getcwd() == "/box", "the working directory is " + os.getcwd())
-for path in sys.argv[1:]:
+for path in sys.argv[2:]:
     check(not os.path.exists(path), "can see " + path)
 pids = [p for p in os.listdir("/proc") if p.isdigit()]
 check(len(pids) <= 3, "sees %d processes" % len(pids))
 check(os.readlink("/proc/self/ns/pid") == os.readlink("/proc/self/ns/pid_for_children"), "children are created outside the sandbox's pid namespace")
 check(sorted(int(fd) for fd in os.listdir("/proc/self/fd")) == [0, 1, 2, 3], "unexpected open files")
-check("pytest" in sys.modules, "the pre-imported packages are missing")
+check(sys.argv[1] in sys.modules, "the pre-imported packages are missing")
 print("ok" if not problems else "; ".join(problems))
 `
 
@@ -80,7 +95,10 @@ func probeForkServer(forkServerDir string) func(ctx context.Context, s *forkserv
 				hidden[i] = abs
 			}
 		}
-		argv := append([]string{"-c", probeScript}, hidden...)
+		// A module the fork server imports and a new interpreter doesn't.
+		marker := map[forkserver.Kind]string{forkserver.Base: "ctypes", forkserver.Light: "pytest",
+			forkserver.Scientific: "pandas", forkserver.Torch: "torch"}[s.Kind]
+		argv := append([]string{"-c", probeScript, marker}, hidden...)
 		python := strings.ReplaceAll(Config.Path.Python, "{version}", s.Version)
 		res, err := sandbox.Execute(ctx, append([]string{python, "-IBu"}, argv...), sandbox.ExecOptions{
 			StdioMode:      "file",
@@ -102,8 +120,8 @@ func probeForkServer(forkServerDir string) func(ctx context.Context, s *forkserv
 	}
 }
 
-// StartForkServers starts a light and a heavy fork server for every Python
-// version, unless PYTHON_FORK_SERVER=off. They become ready in the background;
+// StartForkServers starts the fork servers (base, light, scientific, torch) for every
+// Python version, unless PYTHON_FORK_SERVER=off. They become ready in the background;
 // until then (or if they fail) programs start a new interpreter.
 func StartForkServers(ctx context.Context) error {
 	dir := filepath.Join(sandbox.Config.Path.Temp, "forkserver")

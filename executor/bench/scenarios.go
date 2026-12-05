@@ -216,8 +216,8 @@ func scenarios(version string) []*Scenario {
 					Workload: kind + "-" + mode,
 					Level:    level,
 					Clients:  32,
-					Warmup:   2 * time.Second,
-					Duration: 10 * time.Second,
+					Warmup:   time.Second,
+					Duration: 5 * time.Second,
 				}
 				var set testSet
 				var exp []*string
@@ -248,8 +248,8 @@ func scenarios(version string) []*Scenario {
 				}
 				if kind == "complex" {
 					s.Clients = 8
-					s.Warmup = 5 * time.Second
-					s.Duration = 20 * time.Second
+					s.Warmup = 3 * time.Second
+					s.Duration = 10 * time.Second
 					set.Limit = cpuLimit(15)
 					for i := range set.Cases {
 						set.Cases[i].Limit = cpuLimit(10)
@@ -272,7 +272,7 @@ func scenarios(version string) []*Scenario {
 	for _, level := range stdioLevels {
 		set, exp := stdioSet(level, 1, addCase)
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "single-stdio", Level: level, Reps: 20,
+			Suite: suiteLatency, Workload: "single-stdio", Level: level, Reps: 10,
 			Desc: "1 trivial stdio case",
 			body: request{Submission: addProg, StdioSets: []testSet{set}}, expected: [][]*string{exp},
 		})
@@ -280,7 +280,7 @@ func scenarios(version string) []*Scenario {
 	for _, level := range unitLevels {
 		set, exp := unitSet(level, 1, func(int) string { return "assert submission.add(1, 2) == 3" })
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "single-unit", Level: level, Reps: 20,
+			Suite: suiteLatency, Workload: "single-unit", Level: level, Reps: 10,
 			Desc: "1 trivial unit test",
 			body: request{Submission: addUnit, UnitSets: []testSet{set}}, expected: [][]*string{exp},
 		})
@@ -291,7 +291,7 @@ func scenarios(version string) []*Scenario {
 	for _, pkg := range []string{"numpy", "scipy", "pandas", "cv2", "sklearn", "torch", "torchvision"} {
 		set, exp := stdioSet("extra_high", 1, addCase)
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "import-" + pkg, Level: "extra_high", Reps: 5,
+			Suite: suiteLatency, Workload: "import-" + pkg, Level: "extra_high", Reps: 3,
 			Desc:     "1 case importing " + pkg,
 			body:     request{Submission: "import " + pkg + "\n" + addProg, StdioSets: []testSet{set}},
 			expected: [][]*string{exp},
@@ -303,7 +303,7 @@ func scenarios(version string) []*Scenario {
 	for _, pkg := range []string{"numpy", "pandas", "sklearn", "torch"} {
 		set, exp := stdioSet("medium", 64, addCase)
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "import-" + pkg + "-64", Level: "medium", Reps: 5,
+			Suite: suiteLatency, Workload: "import-" + pkg + "-64", Level: "medium", Reps: 3,
 			Desc:     "64 cases importing " + pkg,
 			body:     request{Submission: "import " + pkg + "\n" + addProg, StdioSets: []testSet{set}},
 			expected: [][]*string{exp},
@@ -314,14 +314,14 @@ func scenarios(version string) []*Scenario {
 	{
 		set, exp := stdioSet("high", 256, addCase)
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "trivial-256", Level: "high", Reps: 5,
+			Suite: suiteLatency, Workload: "trivial-256", Level: "high", Reps: 3,
 			Desc: "256 trivial cases",
 			body: request{Submission: addProg, StdioSets: []testSet{set}}, expected: [][]*string{exp},
 		})
 	}
 	{
 		s := &Scenario{
-			Suite: suiteLatency, Workload: "trivial-4x256", Level: "medium", Reps: 5,
+			Suite: suiteLatency, Workload: "trivial-4x256", Level: "medium", Reps: 3,
 			Desc: "4 sets of 256 trivial cases",
 			body: request{Submission: addProg},
 		}
@@ -338,7 +338,7 @@ func scenarios(version string) []*Scenario {
 			set.Cases[i].Limit = &limit{OutputSize: 8 << 20}
 		}
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "write-5mib-64", Level: "high", Reps: 5,
+			Suite: suiteLatency, Workload: "write-5mib-64", Level: "high", Reps: 3,
 			Desc: "64 cases writing 5 MiB to /tmp",
 			body: request{
 				Submission: "with open('/tmp/out', 'wb') as f:\n    f.write(bytes(5 << 20))\nprint('ok')\n",
@@ -353,7 +353,7 @@ func scenarios(version string) []*Scenario {
 	{
 		set, exp := stdioSet("medium", 64, addCase)
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "trivial-64", Level: "medium", Reps: 10,
+			Suite: suiteLatency, Workload: "trivial-64", Level: "medium", Reps: 5,
 			Desc: "64 trivial cases",
 			body: request{Submission: addProg, StdioSets: []testSet{set}}, expected: [][]*string{exp},
 		})
@@ -370,7 +370,7 @@ func scenarios(version string) []*Scenario {
 			})
 		}
 		add(&Scenario{
-			Suite: suiteLatency, Workload: "files-64x32", Level: "medium", Reps: 10,
+			Suite: suiteLatency, Workload: "files-64x32", Level: "medium", Reps: 5,
 			Desc: "64 trivial cases, 32 input files each",
 			body: request{Submission: addProg, StdioSets: []testSet{set}}, expected: [][]*string{exp},
 		})

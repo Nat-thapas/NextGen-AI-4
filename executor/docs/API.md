@@ -7,7 +7,7 @@
 | `HEAD /files/:sha256` | Check whether an input file is cached. |
 | `GET /languages` | List the available languages and their versions (see [Languages](#languages)). |
 | `GET /languages/:name` | One language and its versions. |
-| `GET /health` | Liveness check, never needs an API key. Returns `200 {"status": "ok", "input_file_mode": "mount", "fork_servers": {...}}`. `input_file_mode` is the executor's `INPUT_FILE_MODE` (`mount` or `copy`, see [Input files](#input-files)). `fork_servers` has the state of each [fork server](FORK_SERVER.md#supervision-and-fallback) by Python version and kind, e.g. `{"3.13": {"light": "ready", "heavy": "ready"}}` (empty with `PYTHON_FORK_SERVER=off`). |
+| `GET /health` | Liveness check, never needs an API key. Returns `200 {"status": "ok", "input_file_mode": "mount", "fork_servers": {...}}`. `input_file_mode` is the executor's `INPUT_FILE_MODE` (`mount` or `copy`, see [Input files](#input-files)). `fork_servers` has the state of each [fork server](FORK_SERVER.md#supervision-and-fallback) by Python version and kind, e.g. `{"3.13": {"base": "ready", "light": "ready", "scientific": "ready", "torch": "ready"}}` (empty with `PYTHON_FORK_SERVER=off`). |
 
 `POST /python/execute` reads the raw body as JSON regardless of `Content-Type`.
 
@@ -278,7 +278,7 @@ that imports the library, including ~0.01 s to start Python, on an idle
 
 | Library | numpy | scipy | pandas | opencv | scikit-learn | torch | torchvision |
 |---|---|---|---|---|---|---|---|
-| CPU time | 0.07 s | 0.08 s | 0.25 s | 0.09 s | 0.9 s | 1.2 s | 2.2 s |
+| CPU time | 0.07 s | 0.08 s | 0.26 s | 0.09 s | 0.9 s | 1.2 s | 2.3 s |
 
 In `extra_high`, every case pays this cost: 10 cases importing torchvision
 take up to ~3.5 s of CPU time each (24-core machine, defaults). In `low`,
@@ -292,23 +292,29 @@ does real work on top of importing torch/torchvision may need a higher
 
 <a id="fork-servers"></a>**Fork servers.** In `low`, `medium` and `high`,
 the program (in `medium`, the batch runner; in `low`, pytest) is normally
-forked from a fork server: a Python process that has already imported pytest
-and, for code that mentions numpy, pandas, scipy, sklearn, cv2, matplotlib,
-torch or torchvision, all of those packages and their common submodules. See
-[FORK_SERVER.md](FORK_SERVER.md). What this changes in the response:
+forked from a fork server: a Python process that has already imported the
+packages the code mentions. Stdio code that mentions none gets one with only
+the standard library; unit tests and code that mentions numpy get pytest and
+numpy; code that mentions pandas, scipy, sklearn, cv2 or matplotlib gets those
+too, and code that mentions torch or torchvision gets everything (with the
+common submodules). See
+[FORK_SERVER.md](FORK_SERVER.md#fork-server-kinds). What this changes in the
+response:
 
 - `time` doesn't include importing the pre-imported packages, and in `medium`
   and `low` the batch runner's pre-imports are already done, so they don't
-  count towards the set-level `time.cpu` either. It does include ~10 ms of
-  CPU time for tearing down the inherited memory when the program exits
-  (~1 ms for code that doesn't mention the heavy packages).
-- `memory` includes the fork server's memory that the program inherited:
-  ~27–29 MiB for code that doesn't mention the heavy packages, ~360–380 MiB for
-  code that does, even when it uses little itself.
-- The `memory` limit is an address-space limit, and the address space
-  inherited from the heavy fork server (~1.2 GiB) counts towards it, leaving
-  ~0.8 GiB of the default 2 GiB for the program. Raise the limit for code that
-  needs more.
+  count towards the set-level `time.cpu` either. It does include the CPU time
+  for tearing down the inherited memory when the program exits: ~1 ms, up to
+  ~10 ms for code that mentions torch.
+- `memory` includes the fork server's memory that the program inherited, even
+  when it uses little itself: ~13 MiB for stdio code that mentions no
+  package, ~32–35 MiB with pytest and numpy, ~150–160 MiB for code that mentions
+  pandas, scipy, sklearn, cv2 or matplotlib, ~360–380 MiB for code that
+  mentions torch.
+- The `memory` limit is an address-space limit, and the inherited address
+  space counts towards it: up to ~0.1 GiB, ~0.6 GiB for the scientific packages,
+  ~1.2 GiB with torch, which leaves ~0.8 GiB of the default 2 GiB for the
+  program. Raise the limit for code that needs more.
 - Import-time side effects and warnings of the pre-imported packages happen
   once, in the fork server, and don't appear in `output`.
 
@@ -346,7 +352,8 @@ and `high` measures like `extra_high`.
 >   | torch | 5.19 s → 1.17 s | 1.86 s → 0.005 s |
 >
 >   With fork servers, the batch runner starts with them already imported,
->   and these batches take ~0.65 s whatever the package (see
+>   and what remains is forking each case from a larger process: ~0.09 s for
+>   numpy, ~0.33 s for pandas and scikit-learn, ~0.7 s for torch (see
 >   [FORK_SERVER.md § Performance](FORK_SERVER.md#performance)).
 >
 >   For unit sets, the runner also always pre-imports pytest, its built-in

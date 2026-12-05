@@ -104,7 +104,7 @@ func (e *execution) runBatch(
 	}
 	inputs.apply(&options)
 
-	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, []string{"runner.py"}, sources...), options)
+	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, []string{"runner.py"}, mode == "unit", sources...), options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return nil, err

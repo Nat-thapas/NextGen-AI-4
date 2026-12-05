@@ -30,7 +30,7 @@ for name in ("RLIMIT_STACK", "RLIMIT_CORE", "RLIMIT_MEMLOCK", "RLIMIT_NOFILE", "
     print(name, resource.getrlimit(getattr(resource, name)))
 print(repr(input()), repr(sys.stdin.read()))
 print(os.getuid() == os.geteuid() != 0, os.getgid() == os.getegid() != 0, os.getgroups())
-import numpy  # routes it to the heavy fork server
+import numpy  # pre-imported by every fork server
 def f():
     raise ValueError("boom")
 f()
@@ -107,9 +107,9 @@ except PermissionError:
 child = subprocess.run([sys.executable, "-c", "import os; print(os.readlink('/proc/self/ns/pid'))"], capture_output=True, text=True)
 check(child.stdout.strip() == os.readlink("/proc/self/ns/pid"), "child in another pid namespace: " + child.stdout + child.stderr)
 check(sorted(int(fd) for fd in os.listdir("/proc/self/fd")) == [0, 1, 2, 3], "open files")
-check("torch" in sys.modules or "numpy" not in sys.modules, "not forked from the heavy fork server")
+check("torch" in sys.modules, "not forked from the torch fork server")
 print("ok" if not problems else problems)
-import numpy
+import torch
 `
 	res := mustExecute(t, defaultServer, stdioRequest(program, "high", nil,
 		withLimit(input(""), map[string]any{"processes": 2})))
@@ -137,24 +137,53 @@ func TestForkServerPreimportedTime(t *testing.T) {
 	}
 }
 
-// Code that imports nothing heavy runs in the light fork server, so it isn't
-// charged for the heavy one's memory.
-func TestForkServerLightRouting(t *testing.T) {
+// Code runs in the lightest fork server that has the packages it mentions, so
+// it isn't charged for the heavier ones' memory. (Unit tests always get at
+// least the light one, for pytest: TestForkServerUnitRouting.)
+func TestForkServerRouting(t *testing.T) {
 	requireForkServers(t)
-	// Spelled so that the routing doesn't see the package name.
-	res := mustExecute(t, defaultServer, stdioRequest("import sys\nprint('num' + 'py' in sys.modules, 'pytest' in sys.modules)", "high", nil, input("")))
-	r := res.StdioSets[0][0]
-	expectStatus(t, r, "OK")
-	if r.Output != "False True\n" {
-		t.Errorf("output = %q, want light fork server (no numpy, pytest pre-imported)", r.Output)
-	}
-	if r.Memory > 100<<20 {
-		t.Errorf("memory = %d MiB, want under 100 MiB", r.Memory>>20)
+	// The probe spells the package names so that the routing doesn't see them.
+	const probe = "import sys\nprint(*(m in sys.modules for m in ('pytest', 'num' + 'py', 'pan' + 'das', 'tor' + 'ch')))"
+	for _, tc := range []struct {
+		name, imports, want string
+		maxMemory           int
+	}{
+		{"base", "", "False False False False\n", 50 << 20},
+		{"light", "import numpy\n", "True True False False\n", 100 << 20},
+		{"scientific", "import pandas\n", "True True True False\n", 250 << 20},
+		{"torch", "import pandas, torch\n", "True True True True\n", 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := mustExecute(t, defaultServer, stdioRequest(tc.imports+probe, "high", nil, input("")))
+			r := res.StdioSets[0][0]
+			expectStatus(t, r, "OK")
+			if r.Output != tc.want {
+				t.Errorf("output = %q, want %q (pytest, numpy, pandas, torch pre-imported)", r.Output, tc.want)
+			}
+			if r.Memory > tc.maxMemory {
+				t.Errorf("memory = %d MiB, want under %d MiB", r.Memory>>20, tc.maxMemory>>20)
+			}
+		})
 	}
 }
 
-// Every high case gets its own numpy random state, although the heavy fork
-// server's imports seed it.
+// Unit tests that mention no package run in the light fork server, which has
+// pytest, not the base one.
+func TestForkServerUnitRouting(t *testing.T) {
+	requireForkServers(t)
+	for _, level := range []string{"medium", "high"} {
+		t.Run(level, func(t *testing.T) {
+			res := mustExecute(t, defaultServer, unitRequest("def f():\n    return 1\n", level, nil,
+				script("import sys\nfrom submission import f\n\ndef test_light():\n    assert 'pytest' in sys.modules and 'num' + 'py' in sys.modules\n")))
+			r := res.UnitSets[0][0]
+			expectStatus(t, r, "OK")
+			expectPassed(t, r, true)
+		})
+	}
+}
+
+// Every high case gets its own numpy random state, although the fork
+// servers' imports seed it.
 func TestForkServerNumpyRandom(t *testing.T) {
 	requireScientific(t)
 	cases := []map[string]any{input(""), input(""), input("")}
