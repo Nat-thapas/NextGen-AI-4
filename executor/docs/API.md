@@ -342,6 +342,10 @@ and `high` measures like `extra_high`.
 >   | scikit-learn | 4.38 s → 1.16 s | 1.55 s → 0.005 s |
 >   | torch | 4.90 s → 1.34 s | 1.72 s → 0.006 s |
 >
+>   For unit sets, the runner also always pre-imports pytest, its built-in
+>   and installed plugins and the modules they use, which every case's
+>   `pytest.main` would otherwise import: ~0.1 s less CPU time per case.
+>
 > - The set-level `time.cpu` only counts the batch runner itself (including
 >   its pre-imports), not the cases. The set-level **wall** limit is what
 >   bounds the whole batch, so it must exceed the runner's pre-imports plus

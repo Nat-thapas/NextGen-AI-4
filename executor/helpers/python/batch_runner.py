@@ -59,6 +59,29 @@ PREIMPORT_PACKAGES = frozenset(
     {"numpy", "pandas", "scipy", "sklearn", "cv2", "matplotlib", "torch", "torchvision"}
 )
 
+# Modules that every pytest.main imports, not `import pytest`, pre-imported in unit
+# mode together with pytest's plugins (see preimport_pytest). Otherwise every
+# child imports them again: ~0.1 s of CPU time per test. Mirrors LIGHT_PACKAGES
+# in fork_server.py.
+PYTEST_PREIMPORT_MODULES = [
+    "pytest",
+    "_pytest.assertion.rewrite",
+    "_pytest._argcomplete",
+    # Imported by pytest's plugins and importlib.metadata.
+    "base64",
+    "csv",
+    "difflib",
+    "email.message",
+    "email.parser",
+    "faulthandler",
+    "importlib.metadata",
+    "ipaddress",
+    "pdb",
+    "unittest",
+    "urllib.parse",
+    "xml.etree.ElementTree",
+]
+
 # Unit-mode tests (a JSON list of {"script": ..., "cwd": ...}), see unit_test_module.py.
 UNIT_TESTS_PATH = "tests.json"
 
@@ -262,6 +285,32 @@ def preimport(sources: list[str]) -> None:
     flush_stdio()
 
 
+def preimport_pytest() -> None:
+    """Import pytest, its built-in plugins and the installed ones (entry points),
+    and the modules they use, so children inherit them. Best-effort.
+
+    pytest imports the plugins in every pytest.main, not when pytest is
+    imported. When this runner was forked from a fork server, they are already
+    imported and this is only lookups.
+    """
+    names = list(PYTEST_PREIMPORT_MODULES)
+    try:
+        import importlib.metadata
+
+        from _pytest.config import default_plugins
+
+        names += [f"_pytest.{name}" for name in default_plugins]
+        names += [ep.module for ep in importlib.metadata.entry_points(group="pytest11")]
+    except BaseException:  # noqa: BLE001, S110  # pytest missing or changed: children import what they need
+        pass
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except BaseException:  # noqa: BLE001, S112  # the child imports it again and reports it
+            continue
+    flush_stdio()
+
+
 def unit_sources(submission_path: str) -> list[str]:
     """The submission and the test scripts of a unit set, to scan for imports."""
     sources: list[str] = []
@@ -309,8 +358,7 @@ def main() -> None:
         else:
             preimport([source])
     else:
-        import pytest  # noqa: F401  # import once here so children don't have to
-
+        preimport_pytest()
         preimport(unit_sources(config["submission"]))
 
     # Move everything allocated so far (mostly the pre-imported packages) out of

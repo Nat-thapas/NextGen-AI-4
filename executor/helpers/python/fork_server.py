@@ -54,6 +54,8 @@ import typing
 # doesn't import any heavy package; forking it is ~10x cheaper. Keep the
 # top-level names of "heavy" in sync with heavyPackages in
 # src/handlers/python/forkserver.go, which routes code between the two.
+# The pytest entries of LIGHT_PACKAGES are mirrored in PYTEST_PREIMPORT_MODULES in
+# batch_runner.py, for medium unit batches started without a fork server.
 LIGHT_PACKAGES = [
     "pytest",
     "_pytest.assertion.rewrite",
