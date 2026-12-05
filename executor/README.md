@@ -15,9 +15,13 @@ It supports two kinds of tests:
   imported as a module. Pass/fail is reported for each test.
 
 Test sets and cases can come with **input files** (datasets, images, ...). The
-files are uploaded once to the executor's file cache and then referenced by
-their SHA-256 hash, so they aren't sent again with every submission (see
-[Input files](#input-files)).
+files are kept in the executor's file cache and referenced by their SHA-256
+hash, so they aren't sent again with every submission. They get into the cache
+by an upload, inline in a request (base64) or from a `file://` or `http(s)://`
+URI (see [Input files](#input-files)).
+
+The API can require an **API key** (see [Authentication](#authentication)),
+and `GET /languages` lists the available languages and versions.
 
 Each test set picks an **isolation level**, which trades speed for isolation
 (see [Isolation levels](#isolation-levels)). Except in the strictest level,
@@ -34,6 +38,7 @@ like (see [docs/FORK_SERVER.md](docs/FORK_SERVER.md)).
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [Configuration](#configuration)
+- [Authentication](#authentication)
 - [Isolation levels](#isolation-levels)
 - [Input files](#input-files)
 - [Project layout](#project-layout)
@@ -57,6 +62,7 @@ Example request (TCP mode, i.e. `SOCKET_PATH` empty):
 ```bash
 curl -s http://localhost:6173/python/execute \
   -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $EXECUTOR_API_KEY" \
   -d '{
         "version": "3.13",
         "submission": "a, b = map(int, input().split())\nprint(a + b)",
@@ -74,7 +80,8 @@ curl -s http://localhost:6173/python/execute \
 }
 ```
 
-The `time` and `memory` values above are only examples.
+The `time` and `memory` values above are only examples. The `Authorization`
+header is only needed when [authentication](#authentication) is on.
 
 Over a Unix socket:
 
@@ -149,7 +156,11 @@ precedence. All values are read **once at startup**.
 | `SOCKET_PATH` | *(empty)* | If set, listen on this Unix socket and ignore `HOST`/`PORT`. The socket is created with mode `0777`. |
 | `HOST` | *(empty → all interfaces)* | TCP bind host, used only when `SOCKET_PATH` is empty. |
 | `PORT` | `6173` | TCP port. |
-| `MAX_REQUEST_BODY_SIZE` | `4M` | Maximum body size of `POST /python/execute`; larger bodies get `413`. File uploads aren't affected (see `FILE_MAX_SIZE`). |
+| `MAX_REQUEST_BODY_SIZE` | `16M` | Maximum body size of `POST /python/execute`; larger bodies get `413`. A compressed body (`Content-Encoding`) is limited both before and after decompression. Inline base64 files count, so they can total about 12 MiB by default. File uploads aren't affected (see `FILE_MAX_SIZE`). |
+| `AUTH` | *(on if any key is set)* | `on` or `off`: require an API key on every endpoint except `GET /health` (see [Authentication](#authentication)). `on` without keys, or any other value, aborts startup. `off` ignores the keys. |
+| `API_KEYS` | *(empty)* | Comma-separated API keys, each at least 32 characters. |
+| `API_KEYS_FILE` | *(empty)* | File with more API keys, one per line (blank lines and lines starting with `#` are ignored), e.g. a Docker or Kubernetes secret. Read once at startup. |
+| `RESPONSE_COMPRESSION` | `off` | Compress responses for clients that accept it (`Accept-Encoding`: br, zstd, gzip or deflate): `off`, or one of Fiber's presets: `default`, `best_speed` or `best_compression`. Any other value aborts startup. Compressed requests are always accepted. |
 | `SHUTDOWN_TIMEOUT` | `30s` | On SIGINT/SIGTERM, how long to wait for in-flight requests before aborting them (they get `503`). Give your container runtime a longer stop grace period than this (e.g. compose `stop_grace_period`). |
 | `LOG_LEVEL` | `WARN` | `DEBUG`, `INFO`, `WARN`/`WARNING` or `ERROR`. Any other value aborts startup. Logs go to stdout in slog text format. |
 | `CONCURRENT_EXEC_LIMIT` | `16` | Number of isolate boxes, i.e. the maximum number of sandboxes running at once. Box IDs `0 … N-1` are used. |
@@ -165,6 +176,10 @@ precedence. All values are read **once at startup**.
 | `FILE_CACHE_PATH` | `/var/cache/nextgen-ai-executor/files` | Directory of the [input file cache](#input-files). Unlike `TEMP_PATH`, it is kept across restarts (only its `.tmp` subdirectory, holding interrupted uploads, is cleared). Must not be shared with another executor. |
 | `FILE_CACHE_MAX_SIZE` | `8G` | Total size of the cached files. When an upload doesn't fit, the least recently used files that no running request uses are deleted. |
 | `FILE_MAX_SIZE` | `1G` | Maximum size of one uploaded file. |
+| `FILE_URI_ALLOWED_DIRS` | *(empty)* | Comma-separated absolute directories that `file://` URIs of input files may point into (after resolving symlinks). Empty disables `file://` URIs. Each must exist at startup. |
+| `FILE_URI_ALLOWED_PREFIXES` | *(empty → any)* | Comma-separated URL prefixes (`scheme://host[:port][/path]`) that `http(s)://` URIs of input files, and every redirect, must start with. A path not ending in `/` matches whole path segments only (`/bucket` matches `/bucket/x`, not `/bucket-old/x`). Empty allows every URL. |
+| `FILE_URI_BLOCK_PRIVATE_IPS` | `off` | `on` or `off`: refuse to connect to non-public addresses (loopback, private, link-local, which includes cloud metadata services, CGNAT, ...) when fetching `http(s)://` URIs. It checks the address actually connected to, after DNS resolution: with `HTTP_PROXY`/`HTTPS_PROXY` set, that's the proxy. |
+| `FILE_FETCH_TIMEOUT` | `60s` | How long fetching one input file from a URI may take, including following redirects and reading the body. |
 | `INPUT_FILE_MODE` | `mount` | How [input files](#input-files) get into the sandbox: `mount` (read-only bind mounts, checked at startup) or `copy` (read-only copies in the box). Any other value aborts startup. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
 | `PYTHON_AVAILABLE_VERSIONS` | `3.13` | Comma-separated list of accepted `version` values (no spaces). |
@@ -201,6 +216,30 @@ environment variables. See [docs/API.md § Limits](docs/API.md#limits).
 
 ---
 
+## Authentication
+
+Authentication is optional. It is meant for deployments where the executor is
+reached over a public network (still only by your own backend), for example
+when it runs on another server. With `API_KEYS` or `API_KEYS_FILE` set (or
+`AUTH=on`), every request needs one of the keys:
+
+```
+Authorization: Bearer <key>
+```
+
+- Every endpoint except `GET /health` needs it, so container health checks and
+  load balancers keep working. Without a valid key the answer is `401` with
+  `WWW-Authenticate: Bearer`, and the body isn't read, so unauthenticated uploads
+  aren't received.
+- Keys are at least 32 characters, e.g. `openssl rand -hex 32`. Configure
+  several to rotate them without downtime: add the new one, move the clients
+  over, remove the old one. Keys are only read at startup.
+- The executor doesn't do TLS. Over a public network, put it behind a reverse
+  proxy that terminates TLS, or keys travel in clear text.
+- Auth applies on the Unix socket too.
+
+---
+
 ## Isolation levels
 
 | Level | Stdio sets | Unit sets | How it runs |
@@ -231,19 +270,23 @@ directory. Programs open them with **relative paths** (`open("data.csv")`).
 Absolute paths differ between isolation levels.
 
 Files are stored in a content-addressed cache on the executor and referenced by
-SHA-256, so each file crosses the network only once:
+SHA-256, so each file crosses the network only once. The backend sends
+`POST /python/execute` with `files` on a set (for every case) and/or on cases.
+A cached file is used as it is; a file that isn't cached is added from the
+source the request gives:
 
-1. The backend sends `POST /python/execute` with `files: [{"path": "data.csv", "sha256": "..."}]`
-   on a set (for every case) and/or on cases.
-2. If a file isn't cached, the executor answers `409` with the `missing` hashes
-   and runs nothing.
-3. The backend uploads each missing file with `PUT /files/<sha256>` (raw
-   bytes) and retries.
+| File entry | If the file isn't cached |
+|---|---|
+| `{"path": "data.csv", "sha256": "..."}` | The executor answers `409` with the `missing` hashes and runs nothing. The backend uploads each one with `PUT /files/<sha256>` (raw bytes) and retries. |
+| `{"path": "data.csv", "sha256": "...", "base64": "..."}` | The data is decoded, checked against the hash and stored. |
+| `{"path": "data.csv", "sha256": "...", "uri": "file:///shared/data.csv"}` | The file is copied from shared storage on the same system. Only allowed inside `FILE_URI_ALLOWED_DIRS` (none by default). |
+| `{"path": "data.csv", "sha256": "...", "uri": "https://storage.example.com/data.csv?X-Sig=..."}` | The file is downloaded (public or pre-signed URLs: no credentials are sent), following up to 5 redirects. It can be restricted with `FILE_URI_ALLOWED_PREFIXES` and `FILE_URI_BLOCK_PRIVATE_IPS`. |
 
 The backend can store each file's hash when the file is created, and doesn't
 have to track what the executor has cached. Files that were evicted, or lost
-when the executor was redeployed without its cache volume, are simply
-uploaded again on the next `409`. See [docs/API.md § Input files](docs/API.md#input-files).
+when the executor was redeployed without its cache volume, are simply sent or
+fetched again. Concurrent requests that need the same file from the same URI
+download it once. See [docs/API.md § Input files](docs/API.md#input-files).
 
 ### Input file modes
 
@@ -301,22 +344,29 @@ Other things to keep in mind:
 ```
 .
 ├── src/
-│   ├── main.go                  # Entry point: Fiber app, listener, /health, graceful shutdown
+│   ├── main.go                  # Entry point: Fiber app, middleware, listener, /health, graceful shutdown
+│   ├── auth/
+│   │   └── auth.go              # Optional API key authentication (AUTH, API_KEYS*)
 │   ├── forkserver/
 │   │   ├── forkserver.go        # Starts and supervises the fork servers, sends them jobs
 │   │   └── config.go            # PYTHON_FORK_SERVER* settings
 │   ├── filecache/
 │   │   ├── filecache.go         # Content-addressed input file cache: store, pin, LRU eviction
 │   │   └── config.go            # Cache path and size limits
+│   ├── filesource/
+│   │   ├── filesource.go        # Adding input files to the cache from base64 data, file:// and http(s):// URIs
+│   │   └── config.go            # FILE_URI_* and FILE_FETCH_TIMEOUT settings
 │   ├── handlers/files/
 │   │   └── handler.go           # PUT/HEAD /files/:sha256
+│   ├── handlers/languages/
+│   │   └── handler.go           # GET /languages, GET /languages/:name
 │   ├── handlers/python/
 │   │   ├── handler.go           # Handler type, route registration (POST /python/execute)
 │   │   ├── execute.go           # Request parsing and scheduling, error responses
 │   │   ├── stdio.go             # Stdio sets (medium / high)
 │   │   ├── unit.go              # Unit sets (low / medium / high)
 │   │   ├── batch.go             # Shared medium-isolation batch execution
-│   │   ├── files.go             # Placing input files in the sandbox (per-case directories, mounts or copies)
+│   │   ├── files.go             # Getting input files into the cache, placing them in the sandbox (per-case directories, mounts or copies)
 │   │   ├── check.go             # Startup check that input files can be bind-mounted (INPUT_FILE_MODE=mount)
 │   │   ├── forkserver.go        # Choosing a fork server for the code, the fork servers' startup probe
 │   │   ├── status.go            # Status classification (OK/RE/TLE/MLE/OLE/IE), limit helpers
@@ -343,6 +393,8 @@ Other things to keep in mind:
 ├── tests/
 │   ├── integration_test.go      # Black-box tests against real isolate
 │   ├── files_test.go            # Input file and file cache tests
+│   ├── filesource_test.go       # Input files from base64 data and URIs
+│   ├── api_test.go              # Authentication, compression, languages, body limit
 │   └── forkserver_test.go       # Fork server tests (high vs extra_high, sandboxing)
 ├── docs/
 │   ├── API.md                   # Request/response reference
@@ -392,34 +444,50 @@ input file tests check different guarantees in each mode. Without
 `EXECUTOR_TEST_URL`, the tests use the default server's mode (from the
 environment or `.env`), and also start a server in the other mode to test it.
 
+If that executor requires an API key, set `EXECUTOR_TEST_API_KEY` too. Servers
+the tests start themselves require a generated key.
+
 The tests that need their own server (box-wait timeout, graceful shutdown,
 body and cache size limits, cache persistence, the other input file mode and
-the startup check) are skipped in that mode.
+the startup check, authentication, compression, file URIs) are skipped in that
+mode.
 
 ---
 
 ## Operational notes
 
-- **Health check.** `GET /health` returns `200` with `{"status": "ok"}` and the
-  state of each fork server (`fork_servers`, see
-  [docs/FORK_SERVER.md](docs/FORK_SERVER.md#supervision-and-fallback)).
+- **Health check.** `GET /health` returns `200` with `{"status": "ok"}`, the
+  input file mode in use (`input_file_mode`) and the state of each fork server
+  (`fork_servers`, see
+  [docs/FORK_SERVER.md](docs/FORK_SERVER.md#supervision-and-fallback)). It
+  never needs an API key.
 - **Fork servers.** One light (~30 MiB) and one heavy (~480 MiB) per Python
   version. The heavy one takes ~5 s of CPU time to start, in the background.
   Restart the executor after upgrading Python packages. In a container, run an
   init as PID 1 (`init: true`, as in `docker-compose.yml`): it reaps the jobs
   of a fork server that dies.
-- **No authentication.** Anyone who can reach the socket or port can run code
-  in the sandbox. Use the Unix socket, or a private network, and control access
-  to the socket's directory, since the socket file itself is world-writable.
+- **Access control.** Without [authentication](#authentication), anyone who
+  can reach the socket or port can run code in the sandbox. Then use the Unix
+  socket or a private network, and control access to the socket's directory,
+  since the socket file itself is world-writable. Over a public network, turn
+  authentication on and terminate TLS in a reverse proxy.
+- **Fetching input files.** `http(s)://` URIs make the executor connect where
+  the request says. Callers are trusted, but on a host that can reach internal
+  services, consider `FILE_URI_ALLOWED_PREFIXES` and/or
+  `FILE_URI_BLOCK_PRIVATE_IPS`. `file://` URIs are off unless
+  `FILE_URI_ALLOWED_DIRS` is set: the executor usually runs as root, and the
+  files become readable by submissions. In Docker, mount the shared storage
+  into the container (read-only is enough). Error messages don't repeat a URL's
+  query, which holds a pre-signed URL's signature.
 - **Request size.** At most 16 sets (stdio and unit combined), 1024 cases
   per set and 64 input files per set or case. The body of `/python/execute`
-  is limited by `MAX_REQUEST_BODY_SIZE` (default 4 MiB); uploads by
+  is limited by `MAX_REQUEST_BODY_SIZE` (default 16 MiB); uploads by
   `FILE_MAX_SIZE`. Uploads are streamed to disk, not held in memory.
 - **File cache.** It lives in `FILE_CACHE_PATH`, keeps at most
   `FILE_CACHE_MAX_SIZE` bytes, and survives restarts. Files used by a running
   request are never evicted. If the cache is full of such files, uploads get
-  `507`. Since anyone who can reach the executor can upload, the size cap is
-  also what bounds its disk use.
+  `507`. Since every client can add files, the size cap is also what bounds
+  its disk use.
 - **Queueing.** Work waits up to `ISOLATE_BOX_WAIT_TIMEOUT` for a free box.
   After that the request is aborted with `503`, and its running sandboxes are
   stopped. Fiber can't detect client disconnects, so a client that gives up

@@ -15,7 +15,10 @@
 //
 //	EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 //
-// Tests that need their own specially configured server are skipped then.
+// If that executor requires an API key, set EXECUTOR_TEST_API_KEY. Tests that
+// need their own specially configured server are skipped then. Servers the
+// tests start themselves require a generated API key, sent by every request
+// (see authTransport).
 //
 // Note: the tests use the same isolate box IDs (0 … CONCURRENT_EXEC_LIMIT-1)
 // as a locally running executor, so don't run both at the same time.
@@ -23,6 +26,8 @@ package tests
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,6 +50,7 @@ var (
 	binaryPath    string
 	pythonVersion string
 	inputFileMode string // INPUT_FILE_MODE of the default server
+	testAPIKey    string // API key sent with every request (authTransport)
 	defaultServer *server
 	lowAvailable  bool
 )
@@ -78,7 +84,10 @@ func run(m *testing.M) int {
 	pythonVersion = strings.Split(lookup("PYTHON_AVAILABLE_VERSIONS", "3.13"), ",")[0]
 	inputFileMode = lookup("INPUT_FILE_MODE", "mount")
 
+	http.DefaultTransport = &authTransport{base: http.DefaultTransport}
+
 	if externalURL := os.Getenv("EXECUTOR_TEST_URL"); externalURL != "" {
+		testAPIKey = os.Getenv("EXECUTOR_TEST_API_KEY")
 		defaultServer = &server{url: strings.TrimSuffix(externalURL, "/")}
 		return checkLowAvailable(m)
 	}
@@ -88,6 +97,10 @@ func run(m *testing.M) int {
 		fmt.Printf("skipping integration tests: isolate at %q is not runnable: %v\n", isolatePath, err)
 		return 0
 	}
+
+	key := make([]byte, 24)
+	_, _ = rand.Read(key)
+	testAPIKey = hex.EncodeToString(key)
 
 	tmp, err := os.MkdirTemp("", "executor-it-")
 	if err != nil {
@@ -156,6 +169,15 @@ func startServer(overrides map[string]string) (*server, error) {
 		"TEMP_PATH":       tempPath,
 		"FILE_CACHE_PATH": fileCachePath,
 		"LOG_LEVEL":       "INFO",
+		// Override whatever .env says, so every test server is configured
+		// the same way.
+		"AUTH":                       "on",
+		"API_KEYS":                   testAPIKey,
+		"API_KEYS_FILE":              "",
+		"RESPONSE_COMPRESSION":       "off",
+		"FILE_URI_ALLOWED_DIRS":      "",
+		"FILE_URI_ALLOWED_PREFIXES":  "",
+		"FILE_URI_BLOCK_PRIVATE_IPS": "off",
 	}
 	for k, v := range overrides {
 		env[k] = v
@@ -208,6 +230,18 @@ func (s *server) stop() {
 		_ = s.cmd.Process.Kill()
 		<-s.done
 	}
+}
+
+// authTransport sends testAPIKey with every request that doesn't set its own
+// Authorization header.
+type authTransport struct{ base http.RoundTripper }
+
+func (a *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if testAPIKey != "" && req.Header.Get("Authorization") == "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+testAPIKey)
+	}
+	return a.base.RoundTrip(req)
 }
 
 // ---------------------------------------------------------------------------
@@ -339,13 +373,26 @@ func expectPassed(t *testing.T, got caseResult, want bool) {
 // Tests
 
 func TestHealth(t *testing.T) {
-	resp, err := http.Get(defaultServer.url + "/health")
+	// Health checks work without an API key.
+	req, _ := http.NewRequest(http.MethodGet, defaultServer.url+"/health", nil)
+	req.Header.Set("Authorization", "none")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /health = %d", resp.StatusCode)
+	}
+	var health struct {
+		Status        string `json:"status"`
+		InputFileMode string `json:"input_file_mode"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+		t.Fatal(err)
+	}
+	if health.Status != "ok" || health.InputFileMode != inputFileMode {
+		t.Errorf("health = %+v, want status ok and input_file_mode %q", health, inputFileMode)
 	}
 }
 

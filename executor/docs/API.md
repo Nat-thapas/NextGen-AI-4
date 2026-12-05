@@ -5,9 +5,23 @@
 | `POST /python/execute` | Run a submission against stdio and/or unit test sets. |
 | `PUT /files/:sha256` | Upload an input file to the file cache. |
 | `HEAD /files/:sha256` | Check whether an input file is cached. |
-| `GET /health` | Liveness check. Returns `200 {"status": "ok", "fork_servers": {...}}`, with the state of each [fork server](FORK_SERVER.md#supervision-and-fallback) by Python version and kind, e.g. `{"3.13": {"light": "ready", "heavy": "ready"}}` (empty with `PYTHON_FORK_SERVER=off`). |
+| `GET /languages` | List the available languages and their versions (see [Languages](#languages)). |
+| `GET /languages/:name` | One language and its versions. |
+| `GET /health` | Liveness check, never needs an API key. Returns `200 {"status": "ok", "input_file_mode": "mount", "fork_servers": {...}}`. `input_file_mode` is the executor's `INPUT_FILE_MODE` (`mount` or `copy`, see [Input files](#input-files)). `fork_servers` has the state of each [fork server](FORK_SERVER.md#supervision-and-fallback) by Python version and kind, e.g. `{"3.13": {"light": "ready", "heavy": "ready"}}` (empty with `PYTHON_FORK_SERVER=off`). |
 
 `POST /python/execute` reads the raw body as JSON regardless of `Content-Type`.
+
+**Authentication.** When the executor has API keys configured (see the
+README's [Authentication](../README.md#authentication)), every endpoint except
+`GET /health` needs `Authorization: Bearer <key>`. Otherwise it answers
+`401` with `WWW-Authenticate: Bearer` and
+`{"errors": ["a valid API key is required: ..."], "properties": {}}`.
+
+**Compression.** Request bodies may be compressed with `Content-Encoding:
+gzip`, `br`, `deflate` or `zstd` (other encodings get `415`). The body size
+limit applies to the decompressed body too. (`PUT /files` is the exception:
+see [below](#put-filessha256).) When the executor has `RESPONSE_COMPRESSION`
+on, responses are compressed for clients that send `Accept-Encoding`.
 
 - [Request](#request)
   - [Stdio sets](#stdio-sets)
@@ -19,6 +33,7 @@
   - [Per-level behaviour](#per-level-behaviour)
 - [Errors](#errors)
 - [File cache](#file-cache)
+- [Languages](#languages)
 - [Examples](#examples)
 
 ---
@@ -132,20 +147,36 @@ Things to know when writing scripts:
 
 ```jsonc
 { "path": "data.csv", "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }
+// or, to add the file to the cache if it isn't there yet:
+{ "path": "data.csv", "sha256": "9f86...", "base64": "aWQsbGFiZWwK..." }
+{ "path": "data.csv", "sha256": "9f86...", "uri": "file:///mnt/shared/data.csv" }
+{ "path": "data.csv", "sha256": "9f86...", "uri": "https://storage.example.com/data.csv?X-Signature=..." }
 ```
 
 | Field | Type | Notes |
 |---|---|---|
 | `path` | string | **Required.** File name in the case's working directory. A plain name: no `/`, `\`, `:` or `=`, not `.` or `..`, at most 255 bytes, not starting with `__`, and not one of `submission.py`, `submission_test.py`, `conftest.py`, `tests.json`, `runner.py`, `config.json`, `report.json`, `.config`, or one of pytest's config files (`pytest.ini`, `.pytest.ini`, `pytest.toml`, `.pytest.toml`, `pyproject.toml`, `tox.ini`, `setup.cfg`), which pytest would read in `high` and `extra_high` unit sets. |
-| `sha256` | string | **Required.** SHA-256 of the content, 64 lower-case hex digits. The file must be in the [file cache](#file-cache). |
+| `sha256` | string | **Required.** SHA-256 of the content, 64 lower-case hex digits. |
+| `base64` | string | Optional. The content, in standard base64 (with padding; line breaks are ignored). Used only if the file isn't cached. |
+| `uri` | string | Optional; not together with `base64`. Where to get the content if the file isn't cached: `file:///<absolute path>` (shared storage on the same system; only inside the executor's `FILE_URI_ALLOWED_DIRS`, so disabled by default) or `http://` / `https://` (a public or pre-signed URL: no credentials or extra headers are sent; up to 5 redirects; may be limited by `FILE_URI_ALLOWED_PREFIXES` and `FILE_URI_BLOCK_PRIVATE_IPS`). |
 
 - A set's `files` go to every case of the set. When a case's `files` has the
   same `path` as the set's, the case's file replaces it for that case.
 - `path`s must be unique within one `files` list, and a list has at most
   **64** files.
-- If any referenced file is not in the cache, the request fails with
-  [`409`](#errors) and nothing runs. Upload the files listed in `missing`
-  and retry.
+- A file that is in the [file cache](#file-cache) is used as it is: its
+  `base64` or `uri` is ignored (not decoded or fetched).
+- If a file that isn't cached has neither `base64` nor `uri`, the request fails
+  with [`409`](#errors) and nothing runs (nothing is fetched either). Upload the
+  files listed in `missing` and retry. The empty file is the exception: it is
+  added without a source, since an empty `base64` means no data.
+- Otherwise the missing files are fetched or decoded (up to 8 at a time), checked
+  against their `sha256` and added to the cache before anything runs. A hash
+  listed several times needs a source only once; `base64` is preferred over
+  `uri`. Concurrent requests fetching the same file from the same URI download
+  it once. If any file fails, the request fails (`422`, `502` or `507`, with
+  a `failed` list, see [Errors](#errors)) and nothing runs. The files that
+  succeeded stay cached.
 - Files are placed in the case's **working directory**, so open them with
   relative paths (`open("data.csv")`):
 
@@ -405,9 +436,14 @@ More unit `low` details:
 | Status | When | Body |
 |---|---|---|
 | `400 Bad Request` | The body is not a JSON object (malformed, empty, an array and so on). | `{"errors": ["JSON parse error: <detail>"], "properties": {}}` |
+| `401 Unauthorized` | API keys are configured and the request has no valid `Authorization: Bearer <key>`. | `{"errors": ["a valid API key is required: ..."], "properties": {}}` |
 | `422 Unprocessable Entity` | A field fails validation. | A nested error tree (see below). |
-| `409 Conflict` | Some [input files](#input-files) are not in the file cache. Nothing was run. Upload them (`PUT /files/<sha256>`) and retry. | `{"errors": ["some input files are not in the file cache; ..."], "properties": {}, "missing": ["<sha256>", ...]}`. `missing` is sorted and has no duplicates. |
-| `413 Request Entity Too Large` | The body is larger than `MAX_REQUEST_BODY_SIZE` (default 4 MiB). | `{"errors": ["the request body is larger than the maximum of 4194304 bytes"], "properties": {}}` |
+| `409 Conflict` | Some [input files](#input-files) are not in the file cache and have no `base64` or `uri`. Nothing was run. Upload them (`PUT /files/<sha256>`) and retry. | `{"errors": ["some input files are not in the file cache and have no base64 or uri; ..."], "properties": {}, "missing": ["<sha256>", ...]}`. `missing` is sorted and has no duplicates. |
+| `413 Request Entity Too Large` | The body, or the decompressed body, is larger than `MAX_REQUEST_BODY_SIZE` (default 16 MiB). | `{"errors": ["the request body is larger than the maximum of 16777216 bytes"], "properties": {}}` |
+| `415 Unsupported Media Type` | Unknown `Content-Encoding`. | error body |
+| `422 Unprocessable Entity` (input files) | An input file's `base64` or `uri` is unusable: invalid base64, a `uri` that isn't allowed (`file://` disabled or outside the allowed directories, not a regular file, URL not matching the allowed prefixes, non-public address blocked), content that doesn't match `sha256`, or a file larger than `FILE_MAX_SIZE`. Nothing was run. | `{"errors": ["some input files could not be added to the file cache"], "properties": {}, "failed": [{"sha256": "...", "error": "..."}]}` (also for `502` and `507`). |
+| `502 Bad Gateway` | An input file's `uri` couldn't be read: connection failure, an answer other than `200`, more than 5 redirects, a timeout (`FILE_FETCH_TIMEOUT`, default 60 s), or a `file://` path that doesn't exist or can't be read. If some files gave `422` errors too, the status is `422`. Nothing was run. | as above, with `failed`. A URL's query isn't repeated in `error`. |
+| `507 Insufficient Storage` | An input file doesn't fit in the file cache even after evicting every file not in use. Retry later. | as above, with `failed` |
 | `503 Service Unavailable` | Some part of the request waited longer than `ISOLATE_BOX_WAIT_TIMEOUT` (default 60 s) for a free sandbox, or the server is shutting down. Nothing is returned for the request's other cases; retry later. | `{"errors": ["no sandbox became available within 1m0s; try again later"], "properties": {}}` |
 | `500 Internal Server Error` | Unexpected failure in the service itself. | `{"errors": ["internal error"], "properties": {}}` |
 | `404` / `405` | Wrong path or method. | Fiber's default error body. |
@@ -442,7 +478,8 @@ Example, from the actual validator output:
 ```
 
 Validation happens before the file-cache check, so a request with both
-invalid fields and missing files gets `422`.
+invalid fields and missing files gets `422`. Authentication comes first of
+all (`401`).
 
 ---
 
@@ -464,6 +501,11 @@ curl -s -X PUT --data-binary @data.csv http://localhost:6173/files/$sha
 
 (Use `--data-binary`; `-d` strips newlines.) A file evicted between the upload
 and the retry gives another `409`, so retry a limited number of times.
+
+Instead of uploading, a request can carry the files it needs (`base64`) or say
+where to get them (`uri`), see [Input files](#input-files). They are then
+added to the cache the same way, so later requests can refer to them by hash
+alone.
 
 ### `PUT /files/:sha256`
 
@@ -489,6 +531,20 @@ Error bodies have the usual shape: `{"errors": ["..."], "properties": {}}`.
 if not, `400` if `:sha256` is malformed. It doesn't count as using the file.
 You don't need it for the normal flow (the `409` response already says what is
 missing), but it is handy for pre-uploading.
+
+---
+
+## Languages
+
+`GET /languages` lists the languages the executor runs and the `version`s a
+request may ask for (`PYTHON_AVAILABLE_VERSIONS` for Python):
+
+```json
+{ "languages": [ { "name": "python", "versions": ["3.13"] } ] }
+```
+
+`GET /languages/python` returns one entry, `{"name": "python", "versions": ["3.13"]}`,
+and an unknown name gives `404`.
 
 ---
 

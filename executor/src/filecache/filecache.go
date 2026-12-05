@@ -1,8 +1,8 @@
 // Package filecache is a content-addressed store for input files.
 //
 // Clients upload a file once (Store) and then refer to it by its SHA-256 hash.
-// Requests pin the files they use (Acquire) so that they can't be evicted while
-// being copied into sandboxes. When the cache is full, the least recently used
+// Requests pin the files they use (Acquire, or StoreAcquire for files they
+// bring along) so that they can't be evicted while being used by sandboxes. When the cache is full, the least recently used
 // unpinned files are deleted to make room.
 //
 // The cache index is kept in memory and rebuilt from the directory at startup,
@@ -132,67 +132,81 @@ func Has(hash string) (size int64, ok bool) {
 	return e.size, true
 }
 
-// Acquire pins the given files so they can't be evicted, and marks them as
-// used. If any of them is not cached, nothing is pinned, and the missing
-// hashes are returned (sorted, without duplicates). Otherwise call release
-// once the files are no longer needed.
+// Acquire pins the given files that are cached so they can't be evicted, and
+// marks them as used. The hashes that are not cached are returned in missing
+// (sorted, without duplicates). Call release once the pinned files are no
+// longer needed; it is never nil.
 func Acquire(hashes []string) (release func(), missing []string) {
 	unique := slices.Clone(hashes)
 	slices.Sort(unique)
 	unique = slices.Compact(unique)
 
 	now := time.Now()
+	var pinned []string
 	mu.Lock()
 	for _, h := range unique {
-		if _, ok := entries[h]; !ok {
+		e, ok := entries[h]
+		if !ok {
 			missing = append(missing, h)
+			continue
 		}
-	}
-	if len(missing) > 0 {
-		mu.Unlock()
-		return nil, missing
-	}
-	for _, h := range unique {
-		e := entries[h]
 		e.pins++
 		e.lastUsed = now
+		pinned = append(pinned, h)
 	}
 	mu.Unlock()
 
 	// Persist the last use for restarts. Best-effort.
-	for _, h := range unique {
+	for _, h := range pinned {
 		if err := os.Chtimes(Path(h), time.Time{}, now); err != nil {
 			logger.Logger.Warn("filecache: failed to update modification time", "hash", h, "error", err)
 		}
 	}
 
+	return releaser(pinned), missing
+}
+
+// releaser returns a function that unpins the given files once.
+func releaser(hashes []string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			mu.Lock()
 			defer mu.Unlock()
-			for _, h := range unique {
+			for _, h := range hashes {
 				if e, ok := entries[h]; ok {
 					e.pins--
 				}
 			}
 		})
-	}, nil
+	}
 }
 
 // Store reads a file from r, checks that its SHA-256 is hash, and adds it to
 // the cache. created is false if the file was already cached; r is then not
 // read at all.
 func Store(hash string, r io.Reader) (size int64, created bool, err error) {
-	if size, ok := touch(hash); ok {
-		return size, false, nil
+	size, created, _, err = store(hash, r, false)
+	return size, created, err
+}
+
+// StoreAcquire is Store, but also pins the file (as Acquire does) in the same
+// step, so it can't be evicted before it is used. On success, call release
+// once the file is no longer needed.
+func StoreAcquire(hash string, r io.Reader) (size int64, created bool, release func(), err error) {
+	return store(hash, r, true)
+}
+
+func store(hash string, r io.Reader, pin bool) (size int64, created bool, release func(), err error) {
+	if size, ok := touch(hash, pin); ok {
+		return size, false, pinRelease(hash, pin), nil
 	}
 
 	maxSize := min(Config.MaxFileSize, Config.MaxSize)
 
 	tmp, err := os.CreateTemp(TempDir(), "upload-*")
 	if err != nil {
-		return 0, false, fmt.Errorf("failed to create temp file: %w", err)
+		return 0, false, nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
 	tmpPath := tmp.Name()
 	keep := false
@@ -210,16 +224,16 @@ func Store(hash string, r io.Reader) (size int64, created bool, err error) {
 		err = closeErr
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("failed to receive file: %w", err)
+		return 0, false, nil, fmt.Errorf("failed to receive file: %w", err)
 	}
 	if n > maxSize {
-		return 0, false, ErrTooLarge
+		return 0, false, nil, ErrTooLarge
 	}
 	if hex.EncodeToString(hasher.Sum(nil)) != hash {
-		return 0, false, ErrHashMismatch
+		return 0, false, nil, ErrHashMismatch
 	}
 	if err := os.Chmod(tmpPath, filePerm); err != nil {
-		return 0, false, fmt.Errorf("failed to chmod temp file: %w", err)
+		return 0, false, nil, fmt.Errorf("failed to chmod temp file: %w", err)
 	}
 
 	mu.Lock()
@@ -227,23 +241,31 @@ func Store(hash string, r io.Reader) (size int64, created bool, err error) {
 	if e, ok := entries[hash]; ok {
 		// Another upload of the same file finished first.
 		e.lastUsed = time.Now()
-		return e.size, false, nil
+		if pin {
+			e.pins++
+		}
+		return e.size, false, pinRelease(hash, pin), nil
 	}
 	if !evictLocked(n) {
-		return 0, false, ErrNoSpace
+		return 0, false, nil, ErrNoSpace
 	}
 	if err := os.Rename(tmpPath, Path(hash)); err != nil {
-		return 0, false, fmt.Errorf("failed to move file into the cache: %w", err)
+		return 0, false, nil, fmt.Errorf("failed to move file into the cache: %w", err)
 	}
 	keep = true
-	entries[hash] = &entry{size: n, lastUsed: time.Now()}
+	e := &entry{size: n, lastUsed: time.Now()}
+	if pin {
+		e.pins = 1
+	}
+	entries[hash] = e
 	total += n
 	logger.Logger.Debug("filecache: stored file", "hash", hash, "size", n, "total", total)
-	return n, true, nil
+	return n, true, pinRelease(hash, pin), nil
 }
 
-// touch marks a cached file as used and returns its size.
-func touch(hash string) (int64, bool) {
+// touch marks a cached file as used, pins it if pin is set, and returns its
+// size.
+func touch(hash string, pin bool) (int64, bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	e, ok := entries[hash]
@@ -251,7 +273,19 @@ func touch(hash string) (int64, bool) {
 		return 0, false
 	}
 	e.lastUsed = time.Now()
+	if pin {
+		e.pins++
+	}
 	return e.size, true
+}
+
+// pinRelease returns the release function for a file pinned by store, or nil
+// if pin is false.
+func pinRelease(hash string, pin bool) func() {
+	if !pin {
+		return nil
+	}
+	return releaser([]string{hash})
 }
 
 // evictLocked deletes the least recently used unpinned files until another

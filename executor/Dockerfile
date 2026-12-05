@@ -49,9 +49,11 @@ RUN chmod 644 /etc/apt/keyrings/isolate.asc \
 # - python3, python3-pip: the interpreter submissions run with, and pip to
 #   install packages system-wide.
 # - libgl1, libglib2.0-0t64: runtime libraries needed by opencv-python.
+# - ca-certificates: for fetching input files from https:// URIs.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         isolate=${ISOLATE_VERSION} \
+        ca-certificates \
         python3 \
         python3-pip \
         libgl1 \

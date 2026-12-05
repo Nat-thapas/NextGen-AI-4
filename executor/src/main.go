@@ -10,10 +10,14 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/compress"
 
+	"nextgen-ai-executor/executor/src/auth"
 	"nextgen-ai-executor/executor/src/filecache"
+	"nextgen-ai-executor/executor/src/filesource"
 	"nextgen-ai-executor/executor/src/forkserver"
 	"nextgen-ai-executor/executor/src/handlers/files"
+	"nextgen-ai-executor/executor/src/handlers/languages"
 	"nextgen-ai-executor/executor/src/handlers/python"
 	"nextgen-ai-executor/executor/src/sandbox"
 	"nextgen-ai-executor/executor/src/utils/env"
@@ -27,6 +31,13 @@ func main() {
 	if err := filecache.Init(); err != nil {
 		log.Fatalf("failed to initialize file cache: %v\n", err)
 	}
+	if err := filesource.Init(); err != nil {
+		log.Fatalf("invalid file source configuration: %v\n", err)
+	}
+	if err := auth.Init(); err != nil {
+		log.Fatalf("invalid authentication configuration: %v\n", err)
+	}
+	logger.Logger.Info("authentication", "enabled", auth.Config.Enabled)
 	if err := python.CheckInputFileMounts(context.Background()); err != nil {
 		log.Fatalf("input file check failed: %v\n", err)
 	}
@@ -50,20 +61,39 @@ func main() {
 
 	shutdownTimeout := env.GetDurationEnvWithDefault("SHUTDOWN_TIMEOUT", 30*time.Second)
 
+	// RESPONSE_COMPRESSION: off, or one of Fiber's compress presets.
+	compression := env.GetMappedEnvWithDefault("RESPONSE_COMPRESSION", compress.LevelDisabled, map[string]compress.Level{
+		"off":              compress.LevelDisabled,
+		"default":          compress.LevelDefault,
+		"best_speed":       compress.LevelBestSpeed,
+		"best_compression": compress.LevelBestCompression,
+	})
+
 	app := fiber.New(fiber.Config{
-		// Applies to /python/execute. File uploads are streamed to disk and
-		// limited by FILE_MAX_SIZE instead (see handlers/files).
-		BodyLimit:         int(env.GetSizeEnvWithDefault("MAX_REQUEST_BODY_SIZE", fiber.DefaultBodyLimit)),
+		// Applies to /python/execute (after decoding any Content-Encoding).
+		// File uploads are streamed to disk and limited by FILE_MAX_SIZE
+		// instead (see handlers/files).
+		BodyLimit:         int(env.GetSizeEnvWithDefault("MAX_REQUEST_BODY_SIZE", 16<<20)),
 		StreamRequestBody: true,
 	})
 
+	if compression != compress.LevelDisabled {
+		app.Use(compress.New(compress.Config{Level: compression}))
+	}
+	app.Use(auth.Middleware("/health"))
+
 	app.Get("/health", func(c fiber.Ctx) error {
-		return c.JSON(fiber.Map{"status": "ok", "fork_servers": forkserver.States()})
+		return c.JSON(fiber.Map{
+			"status":          "ok",
+			"input_file_mode": python.Config.InputFileMode,
+			"fork_servers":    forkserver.States(),
+		})
 	})
 
 	pythonHandler := python.NewHandler(baseCtx)
 	pythonHandler.Register(app)
 	files.Register(app)
+	languages.Register(app, []languages.Language{{Name: "python", Versions: python.Config.Versions}})
 
 	listenConfig := fiber.ListenConfig{
 		GracefulContext: signalCtx,

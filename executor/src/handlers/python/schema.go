@@ -2,6 +2,7 @@ package python
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -30,10 +31,13 @@ type ExecLimit struct {
 }
 
 // ExecFile is an input file from the file cache, placed in the case's working
-// directory as Path.
+// directory as Path. If it isn't cached, it is added from Base64 or URI (at
+// most one is set; see package filesource).
 type ExecFile struct {
 	Path   string `zog:"path"`
 	Sha256 string `zog:"sha256"`
+	Base64 string `zog:"base64"`
+	URI    string `zog:"uri"`
 }
 
 type ExecStdioCase struct {
@@ -200,6 +204,16 @@ func validFileName(name string) bool {
 		!slices.Contains(reservedFileNames, name)
 }
 
+// validURI reports whether s is empty or a URI with a scheme filesource
+// supports. The rest is checked when the file is fetched.
+func validURI(s string) bool {
+	if s == "" {
+		return true
+	}
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "file" || u.Scheme == "http" || u.Scheme == "https")
+}
+
 // filesSchema validates a list of input files: valid, unique names and
 // SHA-256 hashes.
 func filesSchema() *zog.SliceSchema {
@@ -212,7 +226,17 @@ func filesSchema() *zog.SliceSchema {
 			Required(zog.Message("file sha256 is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return filecache.ValidHash(*v) },
 				zog.Message("file sha256 must be a SHA-256 hash in lower-case hex")),
-	})).Max(
+		"base64": zog.String(),
+		"URI": zog.String().
+			TestFunc(func(v *string, _ zog.Ctx) bool { return validURI(*v) },
+				zog.Message("file uri must be a file://, http:// or https:// URI")),
+	}).TestFunc(
+		func(val any, _ zog.Ctx) bool {
+			f, ok := val.(*ExecFile)
+			return !ok || f.Base64 == "" || f.URI == ""
+		},
+		zog.Message("a file can have base64 or uri, not both"),
+	)).Max(
 		Config.MaxFilesPerList,
 		zog.Message(fmt.Sprintf("a set or case can have at most %d files", Config.MaxFilesPerList)),
 	).TestFunc(

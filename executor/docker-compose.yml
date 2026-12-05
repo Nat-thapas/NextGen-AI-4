@@ -31,6 +31,16 @@ services:
       # "on" or "off": fork programs from pre-started Python processes (see
       # docs/FORK_SERVER.md).
       PYTHON_FORK_SERVER: ${EXECUTOR_FORK_SERVER:-on}
+      # API keys (see the README's "Authentication"). Empty: no authentication.
+      # In production, prefer API_KEYS_FILE with a secret.
+      API_KEYS: ${EXECUTOR_API_KEYS:-}
+      # off, default, best_speed or best_compression.
+      RESPONSE_COMPRESSION: ${EXECUTOR_RESPONSE_COMPRESSION:-off}
+      # Input files given by URI. For file:// URIs, also mount the shared
+      # storage into the container (read-only is enough).
+      FILE_URI_ALLOWED_DIRS: ${EXECUTOR_FILE_URI_ALLOWED_DIRS:-}
+      FILE_URI_ALLOWED_PREFIXES: ${EXECUTOR_FILE_URI_ALLOWED_PREFIXES:-}
+      FILE_URI_BLOCK_PRIVATE_IPS: ${EXECUTOR_FILE_URI_BLOCK_PRIVATE_IPS:-off}
 
     # The input file cache (FILE_CACHE_PATH, default
     # /var/cache/nextgen-ai-executor/files). A named volume, so uploaded files
@@ -82,6 +92,7 @@ services:
     # aborted cleanly.
     stop_grace_period: 45s
 
+    # /health never needs an API key.
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6173/health', timeout=3)"]
       interval: 30s

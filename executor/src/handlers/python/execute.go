@@ -17,7 +17,6 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"golang.org/x/sync/errgroup"
 
-	"nextgen-ai-executor/executor/src/filecache"
 	"nextgen-ai-executor/executor/src/sandbox"
 	"nextgen-ai-executor/executor/src/utils/logger"
 	"nextgen-ai-executor/executor/src/utils/response"
@@ -68,12 +67,17 @@ func (h *Handler) execute(c fiber.Ctx) error {
 	h.inflight.Add(1)
 	defer h.inflight.Done()
 
-	// With StreamRequestBody, Body() applies the body limit itself and sets
-	// the status to 413 when the body is larger.
+	// Body() decodes a Content-Encoding (gzip, br, deflate, zstd), applies the
+	// body limit itself (to the decoded size too) and sets the status when it
+	// fails: 413 when the body is too large, 415 for an unknown encoding.
 	body := c.Body()
-	if c.Response().StatusCode() == fiber.StatusRequestEntityTooLarge {
+	switch c.Response().StatusCode() {
+	case fiber.StatusRequestEntityTooLarge:
 		return response.Error(c, fiber.StatusRequestEntityTooLarge,
 			fmt.Sprintf("the request body is larger than the maximum of %d bytes", c.App().Config().BodyLimit))
+	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented:
+		return response.Error(c, fiber.StatusUnsupportedMediaType,
+			"unsupported Content-Encoding; use gzip, br, deflate or zstd")
 	}
 
 	data := ExecData{}
@@ -87,13 +91,12 @@ func (h *Handler) execute(c fiber.Ctx) error {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(zog.Issues.Treeify(errs))
 	}
 
-	// Pin the input files so they stay in the cache until the request is done.
-	if hashes := data.fileHashes(); len(hashes) > 0 {
-		release, missing := filecache.Acquire(hashes)
-		if len(missing) > 0 {
-			return response.Error(c, fiber.StatusConflict,
-				"some input files are not in the file cache; upload them with PUT /files/<sha256> and retry",
-				fiber.Map{"missing": missing})
+	// Pin the input files so they stay in the cache until the request is done,
+	// adding the missing ones from their base64 data or URI first.
+	if sources := data.fileSources(); len(sources) > 0 {
+		release, ok, err := acquireFiles(h.baseCtx, c, sources)
+		if !ok {
+			return err
 		}
 		defer release()
 	}
