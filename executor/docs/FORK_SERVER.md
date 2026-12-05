@@ -234,8 +234,8 @@ Measurements come from the job's `wait4` resource usage:
   copy-on-write page faults and the job's exit: tearing down the inherited
   address space costs ~10 ms of CPU time in a heavy job, ~1 ms in a light one.
 - **`memory`** (peak RSS) includes the inherited pages the job touched or
-  that were resident when it was forked: ~25 MiB for a trivial light job,
-  ~330–380 MiB for a heavy one. It says little about what the program itself
+  that were resident when it was forked: ~27–29 MiB for a trivial light job,
+  ~360–380 MiB for a heavy one. It says little about what the program itself
   used.
 - **The memory limit** is an address-space limit, and the inherited address
   space counts: the heavy fork server has ~1.2 GiB mapped, which leaves
@@ -366,49 +366,96 @@ stateDiagram-v2
 
 ## Performance
 
-Throughput of the Docker image on a 24-core machine (WSL2),
+Measured with the [benchmark](../README.md#benchmarking)
+(`-config off:EXECUTOR_FORK_SERVER=off -config on`; the run is
+`bench/results/docs.json`):
+the Docker image on a 24-thread machine (Ryzen 9 3900X, WSL2),
 `CONCURRENT_EXEC_LIMIT=16`, with fork servers off (the behaviour before they
-existed) and on. Each request has one set:
+existed) and on.
 
-- **simple**: a two-sum solution, 10 cases per request, 32 concurrent clients;
+**Throughput.** Each request has one set, sent by a fixed number of clients
+that each send their next request as soon as the previous one returns:
+
+- **simple**: a two-sum solution, 10 cases per request, 32 clients;
 - **complex**: a small torch training loop (`torch.nn.Linear`, 100 SGD
-  steps), 5 cases per request, 8 concurrent clients.
+  steps), 5 cases per request, 8 clients.
 
 | Set | Level | Requests/s, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| simple stdio | `medium` | 234 → 256 | 0.002 → 0.003 s | 9 → 24 MiB |
-| | `high` | 62 → 71 | 0.016 → 0.006 s | 9 → 24 MiB |
-| | `extra_high` | 62 → 63 | 0.016 → 0.016 s | 9 → 9 MiB |
-| complex stdio | `medium` | 2.1 → 28.8 | 1.48 → 0.06 s | 254 → 379 MiB |
-| | `high` | 0.9 → 20.3 | 3.51 → 0.13 s | 309 → 380 MiB |
-| | `extra_high` | 0.9 → 0.9 | 3.51 → 3.46 s | 309 → 309 MiB |
-| simple unit | `low` | 46 → 145 | — | 34 → 29 MiB |
-| | `medium` | 13.5 → 23.9 | 0.15 → 0.09 s | 28 → 29 MiB |
-| | `high` | 5.1 → 21.3 | 0.31 → 0.06 s | 33 → 29 MiB |
-| | `extra_high` | 4.5 → 5.1 | 0.35 → 0.31 s | 33 → 33 MiB |
-| complex unit | `low` | 2.3 → 28.8 | 0.20 → 0.02 s | 318 → 382 MiB |
-| | `medium` | 1.7 → 20.1 | 1.86 → 0.15 s | 264 → 382 MiB |
-| | `high` | 0.7 → 14.9 | 4.43 → 0.19 s | 318 → 383 MiB |
-| | `extra_high` | 0.7 → 0.7 | 4.40 → 4.40 s | 318 → 318 MiB |
+| simple stdio | `medium` | 225 → 236 | 0.002 → 0.003 s | 9 → 27 MiB |
+| | `high` | 61 → 67 | 0.016 → 0.007 s | 9 → 27 MiB |
+| | `extra_high` | 61 → 61 | 0.016 → 0.016 s | 9 → 9 MiB |
+| complex stdio | `medium` | 2.2 → 29.1 | 1.41 → 0.063 s | 254 → 380 MiB |
+| | `high` | 0.7 → 20.3 | 3.61 → 0.13 s | 308 → 381 MiB |
+| | `extra_high` | 0.8 → 0.8 | 3.59 → 3.58 s | 308 → 308 MiB |
+| simple unit | `low` | 45 → 139 | — | 34 → 29 MiB |
+| | `medium` | 18.9 → 22.9 | 0.095 → 0.096 s | 27 → 29 MiB |
+| | `high` | 5.0 → 20.1 | 0.31 → 0.066 s | 33 → 29 MiB |
+| | `extra_high` | 5.0 → 5.0 | 0.31 → 0.31 s | 33 → 33 MiB |
+| complex unit | `low` | 2.4 → 26.8 | 0.19 → 0.026 s | 318 → 382 MiB |
+| | `medium` | 1.8 → 18.8 | 1.75 → 0.15 s | 262 → 382 MiB |
+| | `high` | 0.7 → 13.9 | 4.51 → 0.20 s | 317 → 382 MiB |
+| | `extra_high` | 0.7 → 0.7 | 4.47 → 4.46 s | 318 → 318 MiB |
+
+(In unit `low`, `time` is pytest's wall-clock duration of each test, not
+CPU time.)
 
 - `extra_high` doesn't change (it never uses fork servers), which shows the
   measurements are comparable.
 - **Code that imports nothing heavy gets a bit faster.** It runs in the light
   fork server: the anchor and a ~1.5 ms fork replace starting an interpreter.
-  In unit sets it doesn't pay for importing pytest (~0.1 s) either.
-- **Code using torch gets 10–20× more throughput** in `low`, `medium` and
+  In unit sets it doesn't pay for importing pytest and its plugins either.
+- **Code using torch gets 10–30× more throughput** in `low`, `medium` and
   `high`, mostly from not importing torch in every case (CPU time per case
-  drops from 1.5–4.4 s to 0.03–0.22 s). Without fork servers, CPU time per
-  case went *up* with load (3.5 s against ~1.2 s on an idle machine): with
-  every box importing torch at once, the cores were saturated.
+  drops from 1.4–4.5 s to 0.03–0.20 s). Without fork servers, CPU time per
+  case goes *up* with load (3.6 s, against 1.2 s for a case importing torch
+  on an idle machine, below): with every box importing torch at once, the
+  cores are saturated.
 - **Unit tests cost more than stdio cases** even when trivial: `medium` and
   `high` run a whole `pytest.main` per test. With everything pre-imported,
-  that is still ~0.05 s of CPU time (registering plugins, configuration,
-  collecting fixtures, and two `gc.collect()` calls by pytest's
-  unraisable-exception plugin), against ~0.006 s for a trivial stdio case.
+  that is still ~0.04 s of CPU time idle, ~0.07 s under load (registering
+  plugins, configuration, collecting fixtures, and two `gc.collect()` calls
+  by pytest's unraisable-exception plugin), against ~0.004–0.007 s for a
+  trivial stdio case.
 - Response times aren't comparable between simple and complex rows: the
   simple runs keep 32 × 10 cases in flight for 16 boxes, the complex ones
   8 × 5, so simple requests mostly wait in the queue.
+
+**Response time.** One request at a time on an idle executor (median of 5–20
+requests):
+
+| Request | Level | Response time, off → on | CPU time per case, off → on | Memory per case, off → on |
+|---|---|---|---|---|
+| 1 trivial stdio case | `medium` | 0.033 → 0.020 s | 0.001 → 0.002 s | 9 → 27 MiB |
+| | `high` | 0.017 → 0.013 s | 0.010 → 0.004 s | 9 → 27 MiB |
+| | `extra_high` | 0.017 → 0.017 s | 0.010 → 0.010 s | 9 → 9 MiB |
+| 1 trivial unit test | `low` | 0.19 → 0.056 s | — | 34 → 29 MiB |
+| | `medium` | 0.17 → 0.061 s | 0.039 → 0.039 s | 27 → 29 MiB |
+| | `high` | 0.18 → 0.049 s | 0.17 → 0.039 s | 33 → 29 MiB |
+| | `extra_high` | 0.18 → 0.18 s | 0.18 → 0.17 s | 33 → 33 MiB |
+| 1 case importing torch | `extra_high` | 1.17 → 1.17 s | 1.17 → 1.16 s | 222 → 222 MiB |
+| 64 cases importing numpy | `medium` | 0.12 → 0.65 s | 0.001 → 0.013 s | 17 → 359 MiB |
+| 64 cases importing pandas | `medium` | 0.31 → 0.64 s | 0.003 → 0.012 s | 48 → 359 MiB |
+| 64 cases importing sklearn | `medium` | 0.93 → 0.64 s | 0.005 → 0.012 s | 97 → 359 MiB |
+| 64 cases importing torch | `medium` | 1.17 → 0.66 s | 0.005 → 0.012 s | 151 → 359 MiB |
+| 256 trivial cases | `high` | 0.44 → 0.40 s | 0.015 → 0.007 s | 9 → 27 MiB |
+| 4 sets of 256 trivial cases | `medium` | 0.19 → 0.29 s | 0.001 → 0.003 s | 9 → 27 MiB |
+| 64 trivial cases | `medium` | 0.070 → 0.077 s | 0.001 → 0.002 s | 9 → 27 MiB |
+
+- **A single trivial request is faster at every level but `extra_high`**,
+  and a trivial unit test 3–4× faster.
+- **Large `medium` batches get slower.** The batch runner, forked from a fork
+  server, forks every case itself, one after the other, and forking costs
+  time proportional to its mapped memory. From the heavy fork server
+  (~10 ms per fork), a 64-case batch takes ~0.65 s whatever it imports:
+  faster than importing sklearn or torch once (0.9–1.2 s), but 5× slower for
+  numpy, whose import is cheaper than the forks. From the light one, 1024
+  trivial cases take 0.29 s instead of 0.19 s.
+
+Run-to-run noise between identical runs is within ±4 % for most scenarios.
+It's larger for complex `medium` sets without fork servers (up to ±35 %:
+each request's batch runner imports torch while the others compete for the
+CPU) and for the 64-case `medium` batches with fork servers (±10 %).
 
 ## isolate behaviour this relies on
 

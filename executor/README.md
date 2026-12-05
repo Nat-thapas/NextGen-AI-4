@@ -42,6 +42,8 @@ like (see [docs/FORK_SERVER.md](docs/FORK_SERVER.md)).
 - [Isolation levels](#isolation-levels)
 - [Input files](#input-files)
 - [Project layout](#project-layout)
+- [Testing](#testing)
+- [Benchmarking](#benchmarking)
 - [Operational notes](#operational-notes)
 
 ---
@@ -299,8 +301,9 @@ cache into the sandbox, one mount per file and case.
 
 - Nothing is copied into the box root, so input files don't use box (tmpfs)
   space, and all sandboxes share one copy in the page cache.
-- Setting up the mounts costs about 0.1 ms per file per case: a 64-case
-  `medium` batch with 32 files per case starts about 0.16 s later.
+- Setting up the mounts costs about 0.05 ms per file per case: a 64-case
+  `medium` batch with 32 files per case takes about 0.11 s longer (0.18 s
+  instead of 0.07 s, see [Benchmarking](#benchmarking)).
 - A program can't modify, replace, rename or delete an input file, or make it
   writable. Writing fails (`PermissionError`, or `OSError` with `EROFS` when
   opening with `"w"`, which truncates), and `chmod`, `unlink`,
@@ -390,6 +393,8 @@ Other things to keep in mind:
 │   ├── fork_server.py           # Fork server: pre-imports packages, forks programs into boxes (runs outside, as root)
 │   ├── unit_test_module.py      # Builds pytest tests from unit-test scripts (runs inside the sandbox)
 │   └── unit_color_conftest.py   # Colours low-isolation failure reports
+├── bench/                       # Standard benchmark (go run ./bench), see Benchmarking
+│   └── results/docs.json        # The run behind the numbers in the docs
 ├── tests/
 │   ├── integration_test.go      # Black-box tests against real isolate
 │   ├── files_test.go            # Input file and file cache tests
@@ -451,6 +456,90 @@ The tests that need their own server (box-wait timeout, graceful shutdown,
 body and cache size limits, cache persistence, the other input file mode and
 the startup check, authentication, compression, file URIs) are skipped in that
 mode.
+
+---
+
+## Benchmarking
+
+`bench/` is the standard benchmark. Use it to measure a change instead of
+writing a new one, and to refresh the numbers in the docs. It sends fixed
+workloads to an executor, checks every response (status `OK`, and the
+expected output of stdio cases, so a change that breaks something shows up as
+`bad` cases rather than as a speed-up), and reports throughput, response
+times, and the CPU time and memory reported per case.
+
+```bash
+# Build the image from the working tree, (re)create the compose container,
+# run everything and save the results:
+go run ./bench -compose -out /tmp/before.json
+# ... change something, then compare:
+go run ./bench -compose -out /tmp/after.json -compare /tmp/before.json
+
+# An executor that's already running, on this machine or remote:
+go run ./bench -url https://executor.example.com -api-key "$KEY" -note "staging, 8 vCPU"
+
+# Several configurations of the container in one run, side by side:
+go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off -config on -markdown
+
+go run ./bench -list                      # list the scenarios
+go run ./bench -run 'simple|single'       # only matching scenarios
+go run ./bench -scale 0.3                 # shorter runs, for a quick check
+go run ./bench -report /tmp/after.json -markdown   # re-print saved results, as Markdown tables
+```
+
+Where it runs:
+
+- **`-compose`**: the `docker compose` service from this directory. It runs
+  `docker compose build` (skip with `-no-build`) and
+  `docker compose up --force-recreate`, then waits for the fork servers. Each
+  `-config label:VAR=value,...` is a separate run with those compose
+  variables set (e.g. `EXECUTOR_FORK_SERVER`, `EXECUTOR_INPUT_FILE_MODE`);
+  the other `EXECUTOR_*` variables come from the environment as usual and are
+  recorded with the results. On a host without the AppArmor profile (e.g.
+  WSL2), set `EXECUTOR_APPARMOR_PROFILE=unconfined`.
+- **Otherwise** the executor at `-url` (default `http://127.0.0.1:6173`) or
+  `-socket`, as it is, after waiting for its fork servers to finish starting.
+  `-api-key` (default `$EXECUTOR_API_KEY`) is sent if set. For an executor on
+  this machine, the results record this machine's CPU and this working
+  tree's commit. For a **remote** one (any host that isn't loopback), they
+  can't: nothing is known about its machine, code or `CONCURRENT_EXEC_LIMIT`,
+  so describe it with `-note`. Response times include the network: each run
+  records the median round trip of `GET /health` to tell how much.
+
+Run it from the repository root, and don't run anything else on the
+executor's machine meanwhile. A full run takes about 8 minutes per
+configuration.
+
+Two suites (`-suite`):
+
+| Suite | How | Scenarios |
+|---|---|---|
+| `throughput` | Closed loop: a fixed number of clients, each sending its next request as soon as the previous one returns. It warms up (2–5 s, and until every client has had a response), then counts the requests that complete in a 10–20 s window (longer if fewer than 2 per client completed). | Each level, for four sets: **simple** (a two-sum, 10 cases per request, 32 clients) and **complex** (a small torch training loop, 5 cases, 8 clients), as stdio and as unit tests. |
+| `latency` | One request at a time on an idle executor, after a warmup request: 5–20 requests, the median is reported. | One trivial case or test at each level (the fixed cost of a request); one `extra_high` case importing each scientific package (its import time); a 64-case `medium` batch importing numpy, pandas, sklearn or torch; 256 trivial `high` cases; 4 × 256 trivial `medium` cases; 64 `high` cases writing 5 MiB; 64 trivial `medium` cases without and with 32 input files each (the cost of the mounts). |
+
+To compare two versions:
+
+- Compare runs against the **same executor setup**, with the same `-scale`.
+  `-compare` warns when the target, its machine (when known), the Python
+  version, the scale, a run's configuration or the `/health` round trip
+  differ. Runs are matched by label (`-label` or `-config`), or a single run
+  with a single run.
+- Identical runs differ by up to ±4 % for most scenarios, more for a few
+  (see [docs/FORK_SERVER.md § Performance](docs/FORK_SERVER.md#performance)).
+  Treat smaller differences as no change, and rerun the scenarios that
+  matter with `-run` to confirm a change.
+- `cpu/case` and `mem/case` are the executor's own `time` and `memory`,
+  averaged over the cases. In unit `low`, `time` is pytest's wall-clock
+  duration of each test, and `memory` is the peak of the whole run.
+
+`bench/results/docs.json` is the run behind the numbers in the docs, made
+with `go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off -config on
+-out bench/results/docs.json` (the default configuration is `on`; the `off`
+run is for the comparison in docs/FORK_SERVER.md).
+`go run ./bench -report bench/results/docs.json -markdown` prints it as
+Markdown tables. When you refresh the docs' numbers, replace it with the new
+run. Changing a scenario makes old results incomparable with new ones, so
+refresh the docs then too.
 
 ---
 

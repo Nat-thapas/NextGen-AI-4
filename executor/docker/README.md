@@ -166,14 +166,16 @@ tmpfs:
 | `/tmp` | `TEMP_PATH` (`/tmp/nextgen-ai-executor`): isolate metadata files, `low` unit test JSON reports, `medium` batch case outputs copied out of the box | Deleted after each request. Everything here is a fixed output file copied out of a box, so its size is bounded by the limits (see below). |
 | `/run` | isolate's lock files (`/run/isolate/locks`) | They also disappear on container restart, so a crash can't leave stale locks behind. |
 
-On a local WSL2 test machine (24 threads, isolate 2.7), the change made
-requests about 10–20 % faster:
+On a local WSL2 test machine (24 threads, isolate 2.7, fork servers on),
+tmpfs makes requests about 10–25 % faster (median response time of the
+[benchmark](../README.md#benchmarking)'s `latency` scenarios, with the
+`tmpfs` section removed for the overlay column):
 
 | Request | Overlay filesystem | tmpfs |
 |---|---:|---:|
-| 256 trivial cases, `high` isolation | 0.52 s | 0.42 s |
-| 4 × 256 trivial cases, `medium` isolation | 0.21 s | 0.18 s |
-| 64 cases that each write 5 MiB to `/tmp`, `high` | 0.20 s | 0.18 s |
+| 256 trivial cases, `high` isolation | 0.50 s | 0.40 s |
+| 4 × 256 trivial cases, `medium` isolation | 0.42 s | 0.32 s |
+| 64 cases that each write 5 MiB to `/tmp`, `high` | 0.17 s | 0.15 s |
 
 Most of the time goes to starting isolate and Python, which tmpfs doesn't
 change. The gain should be larger on hosts with slower disks or a slower

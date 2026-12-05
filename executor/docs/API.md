@@ -200,7 +200,7 @@ Things to know when writing scripts:
     (`Read-only file system`). Catch `OSError` to handle both. `chmod`, `utime`, deleting, renaming or replacing them, and
     unmounting or remounting them, fail with other `OSError`s (`EROFS`,
     `EBUSY`, `EPERM`, ...). They don't use sandbox space. Each mount adds
-    roughly 0.1 ms to sandbox setup (one mount per file per case).
+    roughly 0.05 ms to sandbox setup (one mount per file per case).
   - `copy`: files are copied into the sandbox, once per sandbox, and
     hard-linked for the other cases in it. Depending on the setup, a program
     may be able to `chmod`, change or delete its copy. In `medium`, that
@@ -272,12 +272,13 @@ These values are compiled in (`src/handlers/python/config.go`).
 
 **The defaults are sized for typical code using the scientific packages**
 (sets of up to ~10 cases), so most of it runs without raising any limit.
-Importing them takes noticeable CPU time (measured single-threaded; more when
-many cases run in parallel):
+Importing them takes noticeable CPU time (CPU time of one `extra_high` case
+that imports the library, including ~0.01 s to start Python, on an idle
+24-thread machine; more when many cases run in parallel):
 
 | Library | numpy | scipy | pandas | opencv | scikit-learn | torch | torchvision |
 |---|---|---|---|---|---|---|---|
-| CPU time | 0.07 s | 0.08 s | 0.3 s | 0.3 s | 0.7 s | 1.2 s | 2.2 s |
+| CPU time | 0.07 s | 0.08 s | 0.25 s | 0.09 s | 0.9 s | 1.2 s | 2.2 s |
 
 In `extra_high`, every case pays this cost: 10 cases importing torchvision
 take up to ~3.5 s of CPU time each (24-core machine, defaults). In `low`,
@@ -302,7 +303,7 @@ torch or torchvision, all of those packages and their common submodules. See
   CPU time for tearing down the inherited memory when the program exits
   (~1 ms for code that doesn't mention the heavy packages).
 - `memory` includes the fork server's memory that the program inherited:
-  ~25 MiB for code that doesn't mention the heavy packages, ~330–380 MiB for
+  ~27–29 MiB for code that doesn't mention the heavy packages, ~360–380 MiB for
   code that does, even when it uses little itself.
 - The `memory` limit is an address-space limit, and the address space
   inherited from the heavy fork server (~1.2 GiB) counts towards it, leaving
@@ -333,14 +334,20 @@ and `high` measures like `extra_high`.
 >   - import-time side effects and warnings happen once, in the runner, and
 >     don't appear in the cases' output.
 >
->   64 cases that import a package and add two numbers (24-core machine):
+>   64 cases that import a package and add two numbers, without fork servers
+>   (24-thread machine; "without" imports it with `__import__`, which the
+>   batch runner doesn't see):
 >
->   | Package | Batch wall time, before → after | Case CPU time, before → after |
+>   | Package | Batch wall time, without → with pre-import | Case CPU time, without → with |
 >   |---|---|---|
->   | numpy | 0.29 s → 0.14 s | 0.075 s → 0.002 s |
->   | pandas | 1.13 s → 0.38 s | 0.37 s → 0.004 s |
->   | scikit-learn | 4.38 s → 1.16 s | 1.55 s → 0.005 s |
->   | torch | 4.90 s → 1.34 s | 1.72 s → 0.006 s |
+>   | numpy | 0.28 s → 0.12 s | 0.072 s → 0.001 s |
+>   | pandas | 1.14 s → 0.31 s | 0.37 s → 0.003 s |
+>   | scikit-learn | 3.91 s → 0.93 s | 1.37 s → 0.005 s |
+>   | torch | 5.19 s → 1.17 s | 1.86 s → 0.005 s |
+>
+>   With fork servers, the batch runner starts with them already imported,
+>   and these batches take ~0.65 s whatever the package (see
+>   [FORK_SERVER.md § Performance](FORK_SERVER.md#performance)).
 >
 >   For unit sets, the runner also always pre-imports pytest, its built-in
 >   and installed plugins and the modules they use, which every case's
