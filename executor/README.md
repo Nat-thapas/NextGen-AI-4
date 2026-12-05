@@ -472,9 +472,14 @@ mode.
   since the socket file itself is world-writable. Over a public network, turn
   authentication on and terminate TLS in a reverse proxy.
 - **Fetching input files.** `http(s)://` URIs make the executor connect where
-  the request says. Callers are trusted, but on a host that can reach internal
-  services, consider `FILE_URI_ALLOWED_PREFIXES` and/or
-  `FILE_URI_BLOCK_PRIVATE_IPS`. `file://` URIs are off unless
+  the request says. Callers are trusted, but a caller that sends an arbitrary
+  URI can make the executor reach whatever it can (SSRF): loopback (including
+  the executor's own port), link-local cloud metadata, and other internal
+  services. `FILE_URI_BLOCK_PRIVATE_IPS` (off by default) refuses non-public
+  addresses, checked after DNS resolution and on every redirect; turn it on,
+  and/or set `FILE_URI_ALLOWED_PREFIXES`, on a host that can reach internal
+  services. Content is content-addressed, so a fetched body only enters a
+  sandbox if its SHA-256 matches the one the request gave. `file://` URIs are off unless
   `FILE_URI_ALLOWED_DIRS` is set: the executor usually runs as root, and the
   files become readable by submissions. In Docker, mount the shared storage
   into the container (read-only is enough). Error messages don't repeat a URL's
