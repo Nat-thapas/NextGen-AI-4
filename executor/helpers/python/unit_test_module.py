@@ -83,7 +83,9 @@ def _compile_body(index: int, source: str) -> typing.Callable[[dict], None]:
     return run
 
 
-def _define_test(index: int, source: str, cwd: str | None, marker: str | None) -> typing.Callable[[], None]:
+def _define_test(
+    index: int, source: str, cwd: str | None, marker: str | None
+) -> typing.Callable[[], None]:
     try:
         body = _compile_body(index, source)
     except Exception as exc:  # noqa: BLE001  # SyntaxError, ValueError (null bytes), RecursionError, ...

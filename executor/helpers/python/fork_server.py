@@ -163,7 +163,8 @@ class Limit(typing.TypedDict):
 
 
 class Job(typing.TypedDict):
-    argv: list[str]  # python arguments after -IBu: [script, ...], ["-m", module, ...] or ["-c", code, ...]
+    # python arguments after -IBu: [script, ...], ["-m", module, ...] or ["-c", code, ...]
+    argv: list[str]
     env: dict[str, str]
     cwd: str
     stdin: str  # file in the sandbox, "" = /dev/null
@@ -265,7 +266,14 @@ def main() -> None:
     with open("/proc/self/status", "r", encoding="ascii") as f:
         vm_size = next((int(line.split()[1]) * 1024 for line in f if line.startswith("VmSize:")), 0)
     print(
-        json.dumps({"ready": True, "seconds": round(time.monotonic() - start, 3), "vm_size": vm_size, "failed_imports": failed}),
+        json.dumps(
+            {
+                "ready": True,
+                "seconds": round(time.monotonic() - start, 3),
+                "vm_size": vm_size,
+                "failed_imports": failed,
+            }
+        ),
         flush=True,
     )
 
@@ -440,11 +448,15 @@ def apply_limits(limit: Limit) -> None:
     set_rlimit(resource.RLIMIT_CORE, 0)
     set_rlimit(resource.RLIMIT_MEMLOCK, 0)
     set_rlimit(resource.RLIMIT_AS, limit["memory"] if limit["memory"] >= 0 else unlimited)
-    set_rlimit(resource.RLIMIT_FSIZE, limit["output_size"] if limit["output_size"] >= 0 else unlimited)
+    set_rlimit(
+        resource.RLIMIT_FSIZE, limit["output_size"] if limit["output_size"] >= 0 else unlimited
+    )
     set_rlimit(resource.RLIMIT_NOFILE, limit["open_files"] if limit["open_files"] >= 0 else 1024)
     # RLIMIT_NPROC counts every process of the sandbox user, and the anchor
     # is one of them, so allow one more.
-    set_rlimit(resource.RLIMIT_NPROC, limit["processes"] + 1 if limit["processes"] >= 0 else unlimited)
+    set_rlimit(
+        resource.RLIMIT_NPROC, limit["processes"] + 1 if limit["processes"] >= 0 else unlimited
+    )
 
 
 def join_new_session_keyring() -> None:
