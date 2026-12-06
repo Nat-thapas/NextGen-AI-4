@@ -37,6 +37,7 @@ import argparse
 import atexit
 import builtins
 import ctypes
+import errno
 import gc
 import importlib
 import importlib.machinery
@@ -59,7 +60,7 @@ import weakref
 # first: each kind's zygote is forked from the previous one's after its
 # imports, imports its own packages on top, and so holds everything the
 # previous kinds hold. Forking costs time proportional to the zygote's memory
-# (~1.1 ms for base, ~15 ms for torch), so the executor routes code to the
+# (~1.1 ms for base, ~9 ms for torch), so the executor routes code to the
 # lightest kind that has every package it mentions; keep the top-level names in
 # sync with the patterns in src/handlers/python/forkserver.go.
 # The pytest entries of LIGHT_PACKAGES are mirrored in PYTEST_PREIMPORT_MODULES in
@@ -168,6 +169,7 @@ PR_SET_DUMPABLE = 4
 PR_SET_CHILD_SUBREAPER = 36
 PR_SET_NO_NEW_PRIVS = 38
 KEYCTL_JOIN_SESSION_KEYRING = 1
+MADV_COLLAPSE = 25
 SYS_KEYCTL = 250  # x86_64
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -297,6 +299,54 @@ def warm_up_compiler() -> None:
     )
 
 
+def collapse_huge_pages() -> int:
+    """Back the zygote's anonymous memory with transparent huge pages, where
+    the kernel can, and return how much of it is now in huge pages (bytes).
+
+    ``fork()`` copies the page tables of the zygote's memory, and the job's
+    exit tears them down again: one entry per 4 KiB page, but one per 2 MiB
+    huge page. In the torch zygote this took the fork and exit of a trivial
+    job from ~15 ms to ~9 ms. A job's first write to a huge page splits it
+    back into 4 KiB pages in the job only, and copies just the 4 KiB page
+    written; the zygote keeps its huge pages.
+
+    ``MADV_COLLAPSE`` (Linux 6.1+) collapses the given range now, whatever
+    the system-wide THP setting (except ``never``), and leaves memory
+    allocated later (in jobs too) in 4 KiB pages. The kernel refuses ranges
+    with no page written since the last fork, so a zygote forked from another
+    leaves the memory it inherited as the previous zygote left it, and only
+    collapses ranges it wrote to. Ranges it can't collapse (too little of
+    them populated, no free 2 MiB block, ...) just stay in 4 KiB pages.
+    """
+    try:
+        with open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "rb") as f:
+            huge = int(f.read())
+    except (OSError, ValueError):
+        return 0  # no THP support
+    madvise = libc.madvise
+    madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    with open("/proc/self/maps", "r", encoding="ascii") as f:
+        maps = f.read().splitlines()
+    for line in maps:
+        fields = line.split()
+        # Private writable anonymous memory: the heap and nameless mappings.
+        if fields[1] != "rw-p" or (len(fields) > 5 and fields[5] != "[heap]"):
+            continue
+        start, end = (int(address, 16) for address in fields[0].split("-"))
+        start = -(-start // huge) * huge
+        end = end // huge * huge
+        for address in range(start, end, huge):
+            # One range at a time, so that a range that fails can be retried
+            # (EAGAIN: a page was busy) and doesn't stop the rest (ENOMEM).
+            for _ in range(2):
+                if madvise(address, huge, MADV_COLLAPSE) == 0 or ctypes.get_errno() != errno.EAGAIN:
+                    break
+    with open("/proc/self/smaps_rollup", "r", encoding="ascii") as f:
+        return next(
+            (int(line.split()[1]) * 1024 for line in f if line.startswith("AnonHugePages:")), 0
+        )
+
+
 def thread_count() -> int:
     return len(os.listdir("/proc/self/task"))
 
@@ -311,6 +361,11 @@ def main() -> None:
         help="a kind of zygote to start and its socket, in chain order (lightest first)",
     )
     parser.add_argument("--workers", type=int, required=True)
+    parser.add_argument(
+        "--huge-pages",
+        action="store_true",
+        help="collapse each zygote's memory into transparent huge pages (see collapse_huge_pages)",
+    )
     parser.add_argument(
         "--script",
         action="append",
@@ -327,7 +382,7 @@ def main() -> None:
     # Die with the executor (the executor also stops the zygotes on shutdown).
     libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
     scripts = [tuple(script.split("=", 1)) for script in args.script]
-    zygote(tiers, 0, args.workers, scripts)
+    zygote(tiers, 0, args.workers, scripts, args.huge_pages)
 
 
 def report(message: dict[str, typing.Any]) -> None:
@@ -340,6 +395,7 @@ def zygote(
     index: int,
     workers_count: int,
     scripts: list[tuple[str, str]],
+    huge_pages: bool,
 ) -> typing.NoReturn:
     """Runs the zygote of tiers[index]: imports its packages (the first one
     also preloads the scripts), forks the next tier's zygote, then serves jobs
@@ -376,6 +432,9 @@ def zygote(
     # so that collections in jobs don't walk (and copy) the inherited objects.
     gc.collect()
     gc.freeze()
+    # Before any fork: afterwards the pages are write-protected and can't be
+    # collapsed (which also keeps a tier from copying what it inherited).
+    huge_page_bytes = collapse_huge_pages() if huge_pages else 0
 
     # Fork the next tier now, before this one has a socket or workers to
     # leak into it. It shares this zygote's memory, so it only adds what it
@@ -389,7 +448,7 @@ def zygote(
                 libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
                 if os.getppid() != parent:  # the parent died before prctl
                     os._exit(1)
-                zygote(tiers, index + 1, workers_count, scripts)
+                zygote(tiers, index + 1, workers_count, scripts, huge_pages)
             except BaseException:  # noqa: BLE001  # never return into the parent's code
                 traceback.print_exc()
                 os._exit(1)
@@ -422,6 +481,7 @@ def zygote(
             "ready": True,
             "seconds": round(time.monotonic() - start, 3),
             "vm_size": vm_size,
+            "huge_pages": huge_page_bytes,
             "failed_imports": failed,
         }
     )

@@ -49,9 +49,9 @@ const (
 	// Light adds pytest, its plugins and numpy (~2 ms).
 	Light Kind = "light"
 	// Scientific adds pandas, scipy, scikit-learn, opencv and matplotlib
-	// (~5–8 ms).
+	// (~7 ms).
 	Scientific Kind = "scientific"
-	// Torch adds torch and torchvision (~15 ms).
+	// Torch adds torch and torchvision (~9 ms, ~15 ms without huge pages).
 	Torch Kind = "torch"
 )
 
@@ -302,6 +302,7 @@ type statusMessage struct {
 	Error         string   `json:"error"`
 	Seconds       float64  `json:"seconds"`
 	VMSize        int64    `json:"vm_size"`
+	HugePages     int64    `json:"huge_pages"`
 	FailedImports []string `json:"failed_imports"`
 }
 
@@ -315,6 +316,9 @@ type probeResult struct {
 // returns why it stopped.
 func (c *chain) runOnce(ctx context.Context, script string) error {
 	args := []string{"-IBu", script, "--workers", fmt.Sprint(c.opts.Workers)}
+	if Config.HugePages {
+		args = append(args, "--huge-pages")
+	}
 	for _, s := range c.servers {
 		args = append(args, "--tier", string(s.Kind)+":"+s.socket)
 	}
@@ -413,7 +417,7 @@ func (c *chain) runOnce(ctx context.Context, script string) error {
 				continue
 			}
 			logger.Logger.Info("forkserver: started", "version", c.version, "kind", s.Kind,
-				"seconds", msg.Seconds, "vmSize", msg.VMSize, "workers", c.opts.Workers)
+				"seconds", msg.Seconds, "vmSize", msg.VMSize, "hugePages", msg.HugePages, "workers", c.opts.Workers)
 			for _, failure := range msg.FailedImports {
 				logger.Logger.Info("forkserver: package not pre-imported", "version", c.version, "kind", s.Kind, "error", failure)
 			}

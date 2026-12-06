@@ -8,8 +8,8 @@ A **fork server** (or *zygote*) is a long-running Python process that has
 already imported those packages. To run a program, the executor has a process
 forked from it and moved into the program's isolate sandbox. The program
 starts with the packages already loaded, so its `import torch` is just a
-dictionary lookup. Forking costs ~1 ms (base fork server) to ~15 ms
-(torch), against 1–2 s for importing.
+dictionary lookup. Forking costs ~1 ms (base fork server) to ~9 ms
+(torch, with [huge pages](#huge-pages)), against 1–2 s for importing.
 
 Fork servers are used by every isolation level except `extra_high`, which
 always starts a new interpreter and gives the most accurate measurements.
@@ -79,9 +79,9 @@ flowchart TB
 - **Workers** share the zygote's memory copy-on-write: 16 workers of the
   torch fork server add ~1 MiB each to its ~420 MiB. Each runs one job at a
   time. Having one worker per box lets forks run in parallel: forking a large
-  process takes ~15 ms of copying page tables, paid by the process that forks.
-  With a single forking process the torch fork server could start only
-  ~60 jobs per second.
+  process takes milliseconds of copying page tables, paid by the process that
+  forks. With a single forking process the torch fork server could start only
+  ~60 jobs per second (before [huge pages](#huge-pages) halved that cost).
 - The **anchor** is what isolate actually runs in the box, in place of the
   program: `helpers/anchor/anchor.c`, a static binary that starts in
   ~0.6 ms. (A Python anchor took ~16 ms, more than a whole trivial
@@ -166,8 +166,8 @@ one has plus more:
 |---|---|---|---|
 | base | only the standard library modules the fork server itself uses | ~15 MiB | ~1 ms |
 | light | the above plus pytest, its built-in plugins, pytest-json-report, the stdlib modules they use, and numpy | ~45 MiB | ~2 ms |
-| scientific | the above plus pandas, scipy, scikit-learn, opencv, matplotlib and their common submodules | ~210 MiB | ~5–8 ms |
-| torch | the above plus torch, torchvision and their common submodules | ~420 MiB | ~15 ms |
+| scientific | the above plus pandas, scipy, scikit-learn, opencv, matplotlib and their common submodules | ~210 MiB | ~7 ms (~9 ms without huge pages) |
+| torch | the above plus torch, torchvision and their common submodules | ~420 MiB | ~9 ms (~15–18 ms without huge pages) |
 
 They form a chain of processes (see [Processes](#processes)): each zygote is
 forked from the previous one after its imports. So they share the memory of
@@ -216,6 +216,49 @@ otherwise repeat:
   faults.
 - **torch's library finalizers are skipped at exit** (see
   [What the program sees](#what-the-program-sees)).
+- **The memory is collapsed into huge pages** (see [Huge pages](#huge-pages)).
+
+### Huge pages
+
+`fork()` copies the page tables of the memory the zygote has written to
+(which is nearly all of its memory: ~350 of the torch zygote's ~420 MiB is
+anonymous), and the job's exit tears them down again. That's one entry per
+4 KiB page, but only one per 2 MiB transparent huge page (THP). So with
+`PYTHON_FORK_SERVER_HUGE_PAGES=on` (the default), each zygote asks the kernel
+to back its memory with huge pages after its imports, before it forks
+anything (`collapse_huge_pages` in `fork_server.py`):
+
+- **How.** `madvise(MADV_COLLAPSE)` (Linux 6.1+) on each 2 MiB range of its
+  private writable anonymous memory (the heap and nameless mappings). This
+  works whatever the system-wide THP setting is, unless it is `never`, and
+  doesn't change it: memory allocated later, in the zygote or in jobs, stays
+  in 4 KiB pages, and khugepaged doesn't scan the fork servers. Nothing on
+  the host needs to change.
+- **What gets collapsed.** ~260 MiB of the torch zygote (with what it
+  inherits from the scientific one), ~60 MiB of the scientific one, a few
+  MiB of the base and light ones: the rest is in mappings smaller than a huge
+  page, or in ranges too sparsely used. The kernel refuses ranges with no
+  page written since the last fork, so each zygote leaves the memory it
+  inherited as the previous one left it, and doesn't copy it.
+- **Effect.** The fork and exit of a trivial torch job take ~9 ms instead of
+  ~15–18 ms (the exit's share, counted in the job's `time`, ~4 ms instead of
+  ~10 ms), and ~7 ms instead of ~9 ms for a scientific job. Base and light
+  jobs don't change. This matters most in `medium`, where the batch runner
+  forks every case: 64 torch cases take ~0.20 s instead of ~0.31 s (see
+  [Performance](#performance)).
+- **Cost.** A job's first write to a huge page splits it into 4 KiB pages,
+  in the job only (the zygote and the other jobs keep the huge page), and
+  copies only the 4 KiB page written, as without huge pages. The split costs
+  a little more than an ordinary copy-on-write fault, which is why code that
+  touches much of the inherited memory gains less than a trivial job. The
+  collapse takes ~0.2 s of the torch zygote's startup. The fork servers'
+  total memory (PSS) didn't change measurably, and a job's reported
+  `memory` is ~1–2 MiB higher.
+- **When it doesn't work** (an older kernel, THP set to `never`, no free
+  2 MiB blocks of physical memory), the ranges just stay in 4 KiB pages and
+  everything works as with `off`. The ready message logged at startup
+  (`forkserver: started ... hugePages=<bytes>`) shows how much each zygote
+  got.
 
 The executor picks the lightest kind that has every package the submission
 and the test scripts mention: torch when one of them contains `torch` or
@@ -292,8 +335,8 @@ Measurements come from the job's `wait4` resource usage:
 - **`time`** doesn't include importing the pre-imported packages, so it is
   lower than in `extra_high` for code that uses them. It does include
   copy-on-write page faults and the job's exit: tearing down the inherited
-  address space costs ~10 ms of CPU time in a torch job, ~1 ms in a base or
-  light one.
+  address space costs ~4 ms of CPU time in a torch job (~10 ms without
+  [huge pages](#huge-pages)), ~1 ms in a base or light one.
 - **`memory`** (peak RSS) includes the inherited pages the job touched or
   that were resident when it was forked: ~13 MiB for a trivial base job,
   ~32–35 MiB for a light one,
@@ -416,8 +459,10 @@ stateDiagram-v2
   directory visible inside the sandbox, at `PYTHON_FORK_SERVER_ANCHOR`
   (default `/usr/local/libexec/nextgen-executor/anchor`). The Docker image
   does both. Without it, the fork servers turn themselves off. The seccomp profile must
-  allow `setns`, `chroot`, `pidfd_open` and `close_range` (the provided
-  `docker/seccomp.json` does). No AppArmor rule is needed beyond what isolate
+  allow `setns`, `chroot`, `pidfd_open` and `close_range`, and `madvise` for
+  [huge pages](#huge-pages) (the provided `docker/seccomp.json` does).
+  Huge pages also need Linux 6.1 or later, with THP not set to `never` in
+  `/sys/kernel/mm/transparent_hugepage/enabled`. No AppArmor rule is needed beyond what isolate
   needs.
 - **Run an init as PID 1** (`init: true` in compose, or `docker run
   --init`). If a fork server dies while it runs jobs, those jobs are
@@ -428,12 +473,12 @@ stateDiagram-v2
   Python version, with workers sharing their memory. Jobs then use what they
   allocate themselves, plus the pages they modify.
 - **Startup.** The fork servers become ready one after the other: base and light after
-  ~0.2 s, scientific ~1.3 s later, torch ~2.2 s after that.
+  ~0.2 s, scientific ~1.4 s later, torch ~2.3 s after that.
   `PYTHON_FORK_SERVER_START_TIMEOUT` (default 120 s) bounds how long the
   whole chain may take. Requests are served meanwhile, by the lightest ready
   fork server that has their packages, or without one.
 - **Configuration.** `PYTHON_FORK_SERVER` (`on`/`off`),
-  `PYTHON_FORK_SERVER_SCRIPT`, `PYTHON_FORK_SERVER_ANCHOR`,
+  `PYTHON_FORK_SERVER_HUGE_PAGES` (`on`/`off`), `PYTHON_FORK_SERVER_SCRIPT`, `PYTHON_FORK_SERVER_ANCHOR`,
   `PYTHON_FORK_SERVER_START_TIMEOUT`. See the
   README's [Configuration](../README.md#configuration).
 - **Upgrading packages.** The fork servers import packages once, at startup:
@@ -446,7 +491,9 @@ Measured with the [benchmark](../README.md#benchmarking)
 `bench/results/docs.json`):
 the Docker image on a 24-thread machine (Ryzen 9 3900X, WSL2, not tuned for
 benchmarking), `CONCURRENT_EXEC_LIMIT=16`, with fork servers off (the
-behaviour before they existed) and on.
+behaviour before they existed) and on (with [huge pages](#huge-pages), the
+default). The same run also had fork servers on with huge pages off; that
+comparison is at the [end of this section](#huge-pages-on-and-off).
 
 **Throughput.** Each request has one set, sent by a fixed number of clients
 that each send their next request as soon as the previous one returns:
@@ -457,20 +504,20 @@ that each send their next request as soon as the previous one returns:
 
 | Set | Level | Requests/s, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| simple stdio | `medium` | 216 → 323 | 0.002 → 0.002 s | 10 → 13 MiB |
-| | `high` | 59 → 75 | 0.016 → 0.004 s | 9 → 14 MiB |
-| | `extra_high` | 61 → 61 | 0.016 → 0.016 s | 9 → 9 MiB |
-| complex stdio | `medium` | 1.5 → 38 | 1.39 → 0.063 s | 254 → 380 MiB |
-| | `high` | 0.8 → 33 | 3.55 → 0.069 s | 308 → 380 MiB |
-| | `extra_high` | 0.8 → 0.8 | 3.56 → 3.55 s | 308 → 308 MiB |
-| simple unit | `low` | 48 → 170 | — | 32 → 35 MiB |
-| | `medium` | 22.2 → 28.6 | 0.072 → 0.073 s | 27 → 34 MiB |
-| | `high` | 5.8 → 25.7 | 0.26 → 0.047 s | 31 → 34 MiB |
-| | `extra_high` | 5.9 → 5.7 | 0.26 → 0.26 s | 31 → 31 MiB |
-| complex unit | `low` | 1.9 → 37 | 0.19 → 0.026 s | 316 → 382 MiB |
-| | `medium` | 1.5 → 26.3 | 1.67 → 0.12 s | 262 → 381 MiB |
-| | `high` | 0.5 → 22.5 | 4.46 → 0.11 s | 317 → 382 MiB |
-| | `extra_high` | 0.6 → 0.6 | 4.40 → 4.38 s | 317 → 317 MiB |
+| simple stdio | `medium` | 223 → 333 | 0.001 → 0.002 s | 10 → 14 MiB |
+| | `high` | 62 → 77 | 0.015 → 0.004 s | 9 → 15 MiB |
+| | `extra_high` | 62 → 62 | 0.015 → 0.016 s | 9 → 9 MiB |
+| complex stdio | `medium` | 1.6 → 50 | 1.39 → 0.055 s | 254 → 382 MiB |
+| | `high` | 0.7 → 41 | 4.07 → 0.057 s | 309 → 382 MiB |
+| | `extra_high` | 0.7 → 0.7 | 3.62 → 3.64 s | 309 → 309 MiB |
+| simple unit | `low` | 50 → 172 | — | 32 → 35 MiB |
+| | `medium` | 21.8 → 28.2 | 0.072 → 0.073 s | 27 → 34 MiB |
+| | `high` | 5.7 → 25.8 | 0.26 → 0.047 s | 31 → 35 MiB |
+| | `extra_high` | 5.9 → 5.6 | 0.26 → 0.26 s | 31 → 31 MiB |
+| complex unit | `low` | 1.9 → 40 | 0.19 → 0.025 s | 316 → 383 MiB |
+| | `medium` | 1.2 → 31 | 1.76 → 0.12 s | 262 → 383 MiB |
+| | `high` | 0.6 → 25.4 | 4.42 → 0.10 s | 317 → 383 MiB |
+| | `extra_high` | 0.6 → 0.5 | 4.46 → 4.41 s | 318 → 317 MiB |
 
 (In unit `low`, `time` is pytest's wall-clock duration of each test, not
 CPU time.)
@@ -483,10 +530,10 @@ CPU time.)
   more throughput, as the batch runner also starts without an interpreter,
   already compiled (see [Startup work done once](#startup-work-done-once)).
   In unit sets it doesn't pay for importing pytest and its plugins either.
-- **Code using torch gets 18–45× more throughput** in `low`, `medium` and
+- **Code using torch gets 21–59× more throughput** in `low`, `medium` and
   `high`, mostly from not importing torch in every case (CPU time per case
-  drops from 1.4–4.5 s to 0.03–0.12 s). Without fork servers, CPU time per
-  case goes *up* with load (3.6 s, against 1.2 s for a case importing torch
+  drops from 1.4–4.4 s to 0.03–0.12 s). Without fork servers, CPU time per
+  case goes *up* with load (up to 4.1 s, against 1.2 s for a case importing torch
   on an idle machine, below): with every box importing torch at once, the
   cores are saturated.
 - **Unit tests cost more than stdio cases** even when trivial: `medium` and
@@ -504,46 +551,71 @@ requests):
 
 | Request | Level | Response time, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| 1 trivial stdio case | `medium` | 0.035 → 0.014 s | 0.001 → 0.001 s | 10 → 13 MiB |
-| | `high` | 0.018 → 0.011 s | 0.010 → 0.002 s | 9 → 14 MiB |
+| 1 trivial stdio case | `medium` | 0.036 → 0.013 s | 0.001 → 0.000 s | 10 → 14 MiB |
+| | `high` | 0.017 → 0.011 s | 0.010 → 0.002 s | 9 → 15 MiB |
 | | `extra_high` | 0.017 → 0.017 s | 0.010 → 0.010 s | 9 → 9 MiB |
-| 1 trivial unit test | `low` | 0.16 → 0.044 s | — | 32 → 35 MiB |
-| | `medium` | 0.15 → 0.045 s | 0.027 → 0.028 s | 27 → 34 MiB |
-| | `high` | 0.15 → 0.037 s | 0.14 → 0.028 s | 31 → 34 MiB |
-| | `extra_high` | 0.15 → 0.15 s | 0.14 → 0.14 s | 31 → 31 MiB |
-| 1 case importing torch | `extra_high` | 1.15 → 1.17 s | 1.14 → 1.16 s | 222 → 222 MiB |
-| 64 cases importing numpy | `medium` | 0.11 → 0.055 s | 0.002 → 0.002 s | 17 → 31 MiB |
-| 64 cases importing pandas | `medium` | 0.28 → 0.18 s | 0.004 → 0.010 s | 48 → 152 MiB |
-| 64 cases importing sklearn | `medium` | 0.90 → 0.19 s | 0.007 → 0.009 s | 97 → 152 MiB |
-| 64 cases importing torch | `medium` | 1.11 → 0.32 s | 0.007 → 0.016 s | 151 → 359 MiB |
-| 256 trivial cases | `high` | 0.43 → 0.35 s | 0.015 → 0.004 s | 9 → 14 MiB |
-| 4 sets of 256 trivial cases | `medium` | 0.35 → 0.23 s | 0.003 → 0.002 s | 10 → 13 MiB |
-| 64 trivial cases | `medium` | 0.061 → 0.040 s | 0.001 → 0.002 s | 10 → 13 MiB |
+| 1 trivial unit test | `low` | 0.16 → 0.043 s | — | 32 → 35 MiB |
+| | `medium` | 0.16 → 0.042 s | 0.028 → 0.027 s | 27 → 34 MiB |
+| | `high` | 0.15 → 0.037 s | 0.14 → 0.028 s | 31 → 35 MiB |
+| | `extra_high` | 0.16 → 0.15 s | 0.14 → 0.14 s | 31 → 31 MiB |
+| 1 case importing torch | `extra_high` | 1.18 → 1.18 s | 1.17 → 1.16 s | 222 → 222 MiB |
+| 64 cases importing numpy | `medium` | 0.11 → 0.049 s | 0.002 → 0.002 s | 17 → 32 MiB |
+| 64 cases importing pandas | `medium` | 0.28 → 0.17 s | 0.004 → 0.008 s | 48 → 153 MiB |
+| 64 cases importing sklearn | `medium` | 0.90 → 0.16 s | 0.007 → 0.008 s | 97 → 153 MiB |
+| 64 cases importing torch | `medium` | 1.12 → 0.21 s | 0.007 → 0.009 s | 151 → 360 MiB |
+| 256 trivial cases | `high` | 0.44 → 0.35 s | 0.016 → 0.004 s | 9 → 15 MiB |
+| 4 sets of 256 trivial cases | `medium` | 0.21 → 0.22 s | 0.001 → 0.002 s | 10 → 14 MiB |
+| 64 trivial cases | `medium` | 0.059 → 0.037 s | 0.001 → 0.001 s | 10 → 14 MiB |
 
 - **A single trivial request is faster at every level but `extra_high`**,
   and a trivial unit test 3.5–4× faster.
 - **Large `medium` batches pay for forking every case.** The batch runner,
   forked from a fork server, forks every case, and forking costs time
   proportional to the memory it inherited: ~0.5 ms from the base fork
-  server, ~8 ms from the torch one. Batches of more than 16 cases are forked
-  in parallel groups of up to 16 (see the README's
-  [Isolation levels](../README.md#isolation-levels)), which halved the
-  64-case torch batch (0.61 → 0.32 s) compared with forking every case one
-  after the other. It's now 3.5× faster than importing torch once without
-  fork servers. From the scientific fork server a 64-case batch takes
-  ~0.19 s, 1.5× faster than importing pandas and 5× faster than importing
-  scikit-learn without fork servers. numpy and trivial batches are also
-  faster than without fork servers. The cases' reported CPU time is a little
-  higher than without fork servers, and than when they were forked one after
-  the other (torch: 0.013 → 0.016 s): each case starts with more inherited
-  memory to copy on write and, probably, now competes with the forks still
-  going on for the same memory.
+  server, ~4 ms from the torch one (~8 ms without huge pages). Batches of
+  more than 16 cases are forked in parallel groups of up to 16 (see the
+  README's [Isolation levels](../README.md#isolation-levels)), which halved
+  the 64-case torch batch (0.61 → 0.32 s) compared with forking every case
+  one after the other, and huge pages took it to 0.21 s. It's now 5× faster
+  than importing torch once without fork servers. From the scientific fork
+  server a 64-case batch takes ~0.17 s, 1.6× faster than importing pandas
+  and 5.5× faster than importing scikit-learn without fork servers. numpy
+  and trivial batches are also faster than without fork servers. The cases'
+  reported CPU time is a little higher than without fork servers (torch:
+  0.007 → 0.009 s): each case starts with more inherited memory to copy on
+  write and tear down.
 
 Run-to-run noise between identical runs is within ±4 % for most scenarios.
 It's larger for complex `medium` sets without fork servers (up to ±35 %:
 each request's batch runner imports torch while the others compete for the
 CPU), for the 64-case `medium` batches with fork servers (±10 %), and for
 the latency scenarios with 3 requests (±10 %).
+
+### Huge pages on and off
+
+From the same run, fork servers on with `PYTHON_FORK_SERVER_HUGE_PAGES=off`
+→ `on`, for the scenarios that changed by more than the noise. Everything
+else (trivial code, which runs in the base and light fork servers, and
+`extra_high`) was within ±4 %, except simple unit `medium` (26.2 → 28.2
+requests/s), most likely noise: it runs in the light fork server, which has
+almost no huge pages, and the previous run got 28.6 without them. An earlier
+quick run alternating off, on, off, on gave the same results.
+
+| Scenario | Level | off → on |
+|---|---|---|
+| complex stdio, requests/s | `medium` | 39 → 50 (+28 %) |
+| | `high` | 33 → 41 (+24 %) |
+| complex unit, requests/s | `low` | 37 → 40 (+8 %) |
+| | `medium` | 26.0 → 31 (+19 %) |
+| | `high` | 22.0 → 25.4 (+15 %) |
+| 64 cases importing pandas, response time | `medium` | 0.19 → 0.17 s |
+| 64 cases importing sklearn, response time | `medium` | 0.19 → 0.16 s |
+| 64 cases importing torch, response time | `medium` | 0.31 → 0.21 s |
+
+CPU time per torch case drops by 0.01 s in `high` (0.068 → 0.057 s in
+complex stdio) and 0.007 s in a 64-case `medium` batch (0.016 → 0.009 s):
+the exit's teardown of the inherited memory is cheaper. Memory per case is
+1–2 MiB higher.
 
 ## isolate behaviour this relies on
 

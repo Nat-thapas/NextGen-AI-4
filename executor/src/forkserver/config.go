@@ -18,6 +18,9 @@ type ConfigType struct {
 	// StartTimeout is how long a fork server may take to import its
 	// packages and report that it's ready.
 	StartTimeout time.Duration
+	// HugePages is PYTHON_FORK_SERVER_HUGE_PAGES: whether the zygotes collapse
+	// their memory into transparent huge pages, which makes forking cheaper.
+	HugePages bool
 }
 
 var Config = ConfigType{
@@ -25,6 +28,7 @@ var Config = ConfigType{
 	Script:       env.GetEnvWithDefault("PYTHON_FORK_SERVER_SCRIPT", "./helpers/python/fork_server.py"),
 	Anchor:       env.GetEnvWithDefault("PYTHON_FORK_SERVER_ANCHOR", "/usr/local/libexec/nextgen-executor/anchor"),
 	StartTimeout: env.GetDurationEnvWithDefault("PYTHON_FORK_SERVER_START_TIMEOUT", 120*time.Second),
+	HugePages:    env.GetMappedEnvWithDefault("PYTHON_FORK_SERVER_HUGE_PAGES", true, map[string]bool{"on": true, "off": false}),
 }
 
 const (

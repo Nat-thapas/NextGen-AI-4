@@ -31,6 +31,9 @@ services:
       # "on" or "off": fork programs from pre-started Python processes (see
       # docs/FORK_SERVER.md).
       PYTHON_FORK_SERVER: ${EXECUTOR_FORK_SERVER:-on}
+      # "on" or "off": back the fork servers' memory with transparent huge
+      # pages, which makes forking cheaper (see docs/FORK_SERVER.md).
+      PYTHON_FORK_SERVER_HUGE_PAGES: ${EXECUTOR_FORK_SERVER_HUGE_PAGES:-on}
       # API keys (see the README's "Authentication"). Empty: no authentication.
       # In production, prefer API_KEYS_FILE with a secret.
       API_KEYS: ${EXECUTOR_API_KEYS:-}

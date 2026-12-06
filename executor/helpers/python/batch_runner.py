@@ -7,7 +7,8 @@ isolate-style metadata file for every case. The Go side then reads each case's
 output file and metadata file.
 
 Forking costs time proportional to the memory the runner has mapped (~0.5 ms
-without heavy packages, ~8 ms with torch), so large batches are split into
+without heavy packages, ~8 ms with torch, ~4 ms when the runner was forked from
+a fork server with huge pages), so large batches are split into
 groups (see ``fork_groups``): the runner forks a helper process for each group
 but the first, and every helper forks, watches and reports its own group's
 cases, in parallel with the others.
