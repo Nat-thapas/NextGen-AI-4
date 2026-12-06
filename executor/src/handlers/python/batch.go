@@ -79,7 +79,13 @@ func (e *execution) runBatch(
 		runnerCases[i].Limit.OpenFiles++
 	}
 
-	configJSON, err := json.Marshal(batchConfig{Mode: mode, Submission: "submission.py", Cases: runnerCases})
+	config := batchConfig{Mode: mode, Submission: "submission.py", Cases: runnerCases}
+	env := e.env
+	if mode == "unit" {
+		config.PytestArgs = pytestOptions
+		env = e.unitEnv
+	}
+	configJSON, err := json.Marshal(config)
 	if err != nil {
 		logger.Logger.Error("handlers/python/batch: failed to serialize runner config", "mode", mode, "error", err)
 		return allIE(), nil
@@ -93,10 +99,10 @@ func (e *execution) runBatch(
 	inputFiles["config.json"] = sandbox.ExecFileContent{Content: configJSON, Perm: 0644}
 
 	runnerPaths := inputPaths(paths)
-	runnerPaths["runner.py"] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
+	runnerPaths[batchRunnerName] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
 
 	options := sandbox.ExecOptions{
-		Env:               e.env,
+		Env:               env,
 		InputFileContents: inputFiles,
 		InputFilePaths:    runnerPaths,
 		OutputFilePaths:   outputFiles,
@@ -104,7 +110,7 @@ func (e *execution) runBatch(
 	}
 	inputs.apply(&options)
 
-	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, []string{"runner.py"}, mode == "unit", sources...), options)
+	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, []string{batchRunnerName}, mode == "unit", sources...), options)
 	if err != nil {
 		if isFatal(ctx, err) {
 			return nil, err

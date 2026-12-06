@@ -70,7 +70,8 @@ flowchart TB
   [Fork server kinds](#fork-server-kinds)). The executor starts the base
   one. Each imports its packages, freezes the garbage collector
   (`gc.freeze()`), forks the next kind's zygote, then opens a listening Unix
-  socket and forks the workers. The next zygote starts with everything the
+  socket and forks the workers. The base zygote also prepares what every job
+  would otherwise do again (see [Startup work done once](#startup-work-done-once)). The next zygote starts with everything the
   previous one imported, shared copy-on-write, and imports its own packages
   on top. A zygote never runs a job, so it stays in the same state for its
   whole life. It only restarts workers that die and reaps jobs whose worker
@@ -164,7 +165,7 @@ one has plus more:
 | Kind | Pre-imports | RSS | Fork + exit of a trivial job |
 |---|---|---|---|
 | base | only the standard library modules the fork server itself uses | ~15 MiB | ~1 ms |
-| light | the above plus pytest, its built-in and installed plugins, the stdlib modules they use, and numpy | ~45 MiB | ~2 ms |
+| light | the above plus pytest, its built-in plugins, pytest-json-report, the stdlib modules they use, and numpy | ~45 MiB | ~2 ms |
 | scientific | the above plus pandas, scipy, scikit-learn, opencv, matplotlib and their common submodules | ~210 MiB | ~5–8 ms |
 | torch | the above plus torch, torchvision and their common submodules | ~420 MiB | ~15 ms |
 
@@ -184,17 +185,37 @@ The kinds are chosen for two kinds of load:
 - **Fewer, heavier cases** (data science and machine learning problems):
   numpy is in the light fork server, as it adds only ~6 MiB and ~0.3 ms per
   fork, and unit tests always start from at least the light one, since
-  pytest is needed anyway and costs ~0.04 s of CPU time per test. Code using
+  pytest is needed anyway and costs ~0.03 s of CPU time per test. Code using
   the scientific packages or torch forks from larger processes, but saves
   their imports (0.1–2 s) instead.
 
 The base kind imports nothing more than `fork_server.py` itself. The other
 lists are `LIGHT_PACKAGES`, `SCIENTIFIC_PACKAGES` and
-`TORCH_PACKAGES` in `fork_server.py`, plus pytest's plugins
-(`preimport_pytest_plugins`: its `default_plugins` and the `pytest11` entry
-points, so new plugins are picked up). `import pytest` alone doesn't import
-those plugins: every `pytest.main` would, which took ~0.1 s of CPU time per
-unit test. A package that fails to import is skipped and logged at startup.
+`TORCH_PACKAGES` in `fork_server.py`, plus pytest's built-in plugins
+(`preimport_pytest_plugins`: its `default_plugins`; other installed plugins
+aren't loaded, see [docs/API.md § Unit sets](API.md#unit-sets)).
+`import pytest` alone doesn't import those plugins: every `pytest.main`
+would, which took ~0.1 s of CPU time per unit test. A package that fails to import is skipped and logged at startup.
+
+### Startup work done once
+
+Besides the packages, the zygotes do some work once that every job would
+otherwise repeat:
+
+- **The batch runner is compiled and imported once.** The executor passes it
+  with `--script /box/runner.py=<PYTHON_BATCH_RUNNER_SCRIPT>`. The base zygote
+  compiles it and runs its module body (not its main code), which imports
+  the modules it uses. A job whose program is `/box/runner.py` with the same
+  content runs the compiled code instead of compiling it again: that took
+  ~3.6 ms per `medium` or `low` batch, plus ~1.5 ms of imports in the base
+  fork server.
+- **The compiler is warmed up.** CPython sets part of the compiler up on the
+  first `compile()` in a process. The base zygote imports everything from
+  `.pyc` files, so without a warm-up compile every job's first compile
+  (its program) touched ~80 more memory pages, ~0.9 ms of copy-on-write
+  faults.
+- **torch's library finalizers are skipped at exit** (see
+  [What the program sees](#what-the-program-sees)).
 
 The executor picks the lightest kind that has every package the submission
 and the test scripts mention: torch when one of them contains `torch` or
@@ -222,7 +243,7 @@ The job reproduces what `python -IBu <args>` would set up in the same box:
 - the rlimits isolate sets (see below);
 - the traceback of an uncaught exception, exit codes (including
   `sys.exit(...)`), `atexit` handlers and waiting for non-daemon threads at
-  exit.
+  exit (except for the torch finalizers below).
 
 `TestForkServerFidelity` compares these between `high` and `extra_high`.
 
@@ -237,6 +258,13 @@ What differs from a new interpreter:
   Python's `random` reseeds itself after `fork()`, and the job reseeds
   numpy's global generator (some pre-imports, e.g. pandas, seed it). torch's
   default generator is deterministic in every process anyway.
+- **torch's library finalizers don't run at exit.** Importing torch
+  registers ~200 `weakref.finalize` objects that unregister its operator
+  libraries when the interpreter exits. In the torch fork server they are
+  marked not to run at exit: they did nothing useful in a process about to
+  exit, and took ~33 ms of CPU time in every job, counted in its `time`. The
+  batch runner does the same when it imports torch itself. Finalizers created
+  by the program still run.
 - **The garbage collector is frozen** for the inherited objects
   (`gc.get_freeze_count() > 0`), so collections don't touch them.
 - **The job isn't dumpable** (it switched users from root), so its
@@ -414,11 +442,11 @@ stateDiagram-v2
 ## Performance
 
 Measured with the [benchmark](../README.md#benchmarking)
-(`-scale 2 -config off:EXECUTOR_FORK_SERVER=off -config on`; the run is
+(`-config off:EXECUTOR_FORK_SERVER=off -config on`; the run is
 `bench/results/docs.json`):
-the Docker image on a 24-thread machine (Ryzen 9 3900X, WSL2),
-`CONCURRENT_EXEC_LIMIT=16`, with fork servers off (the behaviour before they
-existed) and on.
+the Docker image on a 24-thread machine (Ryzen 9 3900X, WSL2, not tuned for
+benchmarking), `CONCURRENT_EXEC_LIMIT=16`, with fork servers off (the
+behaviour before they existed) and on.
 
 **Throughput.** Each request has one set, sent by a fixed number of clients
 that each send their next request as soon as the previous one returns:
@@ -429,20 +457,20 @@ that each send their next request as soon as the previous one returns:
 
 | Set | Level | Requests/s, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| simple stdio | `medium` | 231 → 275 | 0.001 → 0.002 s | 9 → 13 MiB |
-| | `high` | 60 → 68 | 0.016 → 0.007 s | 9 → 13 MiB |
-| | `extra_high` | 61 → 60 | 0.016 → 0.016 s | 9 → 9 MiB |
-| complex stdio | `medium` | 2.3 → 27.8 | 1.43 → 0.064 s | 254 → 380 MiB |
-| | `high` | 0.8 → 19.5 | 3.69 → 0.13 s | 309 → 381 MiB |
-| | `extra_high` | 0.8 → 0.8 | 3.83 → 3.64 s | 309 → 309 MiB |
-| simple unit | `low` | 44 → 135 | — | 34 → 35 MiB |
-| | `medium` | 18.6 → 21.6 | 0.096 → 0.100 s | 27 → 35 MiB |
-| | `high` | 4.7 → 19.5 | 0.32 → 0.067 s | 33 → 35 MiB |
-| | `extra_high` | 4.8 → 4.8 | 0.32 → 0.32 s | 33 → 33 MiB |
-| complex unit | `low` | 2.4 → 26.7 | 0.20 → 0.026 s | 317 → 382 MiB |
-| | `medium` | 1.7 → 18.7 | 1.85 → 0.15 s | 263 → 382 MiB |
-| | `high` | 0.6 → 14.1 | 4.61 → 0.20 s | 318 → 383 MiB |
-| | `extra_high` | 0.6 → 0.6 | 4.55 → 4.56 s | 318 → 318 MiB |
+| simple stdio | `medium` | 216 → 323 | 0.002 → 0.002 s | 10 → 13 MiB |
+| | `high` | 59 → 75 | 0.016 → 0.004 s | 9 → 14 MiB |
+| | `extra_high` | 61 → 61 | 0.016 → 0.016 s | 9 → 9 MiB |
+| complex stdio | `medium` | 1.5 → 38 | 1.39 → 0.063 s | 254 → 380 MiB |
+| | `high` | 0.8 → 33 | 3.55 → 0.069 s | 308 → 380 MiB |
+| | `extra_high` | 0.8 → 0.8 | 3.56 → 3.55 s | 308 → 308 MiB |
+| simple unit | `low` | 48 → 170 | — | 32 → 35 MiB |
+| | `medium` | 22.2 → 28.6 | 0.072 → 0.073 s | 27 → 34 MiB |
+| | `high` | 5.8 → 25.7 | 0.26 → 0.047 s | 31 → 34 MiB |
+| | `extra_high` | 5.9 → 5.7 | 0.26 → 0.26 s | 31 → 31 MiB |
+| complex unit | `low` | 1.9 → 37 | 0.19 → 0.026 s | 316 → 382 MiB |
+| | `medium` | 1.5 → 26.3 | 1.67 → 0.12 s | 262 → 381 MiB |
+| | `high` | 0.5 → 22.5 | 4.46 → 0.11 s | 317 → 382 MiB |
+| | `extra_high` | 0.6 → 0.6 | 4.40 → 4.38 s | 317 → 317 MiB |
 
 (In unit `low`, `time` is pytest's wall-clock duration of each test, not
 CPU time.)
@@ -451,65 +479,71 @@ CPU time.)
   measurements are comparable.
 - **Code that imports nothing heavy gets faster.** Stdio code runs in the
   base fork server (unit tests in the light one): the anchor and a ~1 ms fork
-  replace starting an interpreter. In `medium`, simple stdio sets get ~20 %
-  more throughput, as the batch runner also starts without an interpreter.
+  replace starting an interpreter. In `medium`, simple stdio sets get ~50 %
+  more throughput, as the batch runner also starts without an interpreter,
+  already compiled (see [Startup work done once](#startup-work-done-once)).
   In unit sets it doesn't pay for importing pytest and its plugins either.
-- **Code using torch gets 10–30× more throughput** in `low`, `medium` and
+- **Code using torch gets 18–45× more throughput** in `low`, `medium` and
   `high`, mostly from not importing torch in every case (CPU time per case
-  drops from 1.4–4.6 s to 0.03–0.20 s). Without fork servers, CPU time per
-  case goes *up* with load (3.7 s, against 1.2 s for a case importing torch
+  drops from 1.4–4.5 s to 0.03–0.12 s). Without fork servers, CPU time per
+  case goes *up* with load (3.6 s, against 1.2 s for a case importing torch
   on an idle machine, below): with every box importing torch at once, the
   cores are saturated.
 - **Unit tests cost more than stdio cases** even when trivial: `medium` and
-  `high` run a whole `pytest.main` per test. With everything pre-imported,
-  that is still ~0.04 s of CPU time idle, ~0.07 s under load (registering
-  plugins, configuration, collecting fixtures, and two `gc.collect()` calls
-  by pytest's unraisable-exception plugin), against ~0.004–0.007 s for a
-  trivial stdio case.
+  `high` run a whole `pytest.main` per test. With everything pre-imported
+  and the unused plugins off, that is still ~0.03 s of CPU time idle,
+  ~0.05 s under load (registering plugins, configuration, collecting
+  fixtures, and two `gc.collect()` calls by pytest's unraisable-exception
+  plugin), against ~0.002–0.004 s for a trivial stdio case.
 - Response times aren't comparable between simple and complex rows: the
   simple runs keep 32 × 10 cases in flight for 16 boxes, the complex ones
   8 × 5, so simple requests mostly wait in the queue.
 
-**Response time.** One request at a time on an idle executor (median of 6–20
+**Response time.** One request at a time on an idle executor (median of 3–10
 requests):
 
 | Request | Level | Response time, off → on | CPU time per case, off → on | Memory per case, off → on |
 |---|---|---|---|---|
-| 1 trivial stdio case | `medium` | 0.034 → 0.020 s | 0.001 → 0.001 s | 9 → 13 MiB |
-| | `high` | 0.017 → 0.013 s | 0.010 → 0.004 s | 9 → 13 MiB |
-| | `extra_high` | 0.018 → 0.018 s | 0.010 → 0.011 s | 9 → 9 MiB |
-| 1 trivial unit test | `low` | 0.19 → 0.058 s | — | 34 → 35 MiB |
-| | `medium` | 0.18 → 0.064 s | 0.040 → 0.041 s | 27 → 35 MiB |
-| | `high` | 0.19 → 0.051 s | 0.18 → 0.042 s | 33 → 35 MiB |
-| | `extra_high` | 0.19 → 0.19 s | 0.18 → 0.18 s | 33 → 33 MiB |
-| 1 case importing torch | `extra_high` | 1.20 → 1.21 s | 1.18 → 1.19 s | 222 → 222 MiB |
-| 64 cases importing numpy | `medium` | 0.12 → 0.087 s | 0.001 → 0.002 s | 17 → 32 MiB |
-| 64 cases importing pandas | `medium` | 0.33 → 0.34 s | 0.003 → 0.007 s | 48 → 153 MiB |
-| 64 cases importing sklearn | `medium` | 0.96 → 0.33 s | 0.005 → 0.007 s | 97 → 153 MiB |
-| 64 cases importing torch | `medium` | 1.19 → 0.72 s | 0.005 → 0.012 s | 151 → 359 MiB |
-| 256 trivial cases | `high` | 0.44 → 0.39 s | 0.016 → 0.007 s | 9 → 13 MiB |
-| 4 sets of 256 trivial cases | `medium` | 0.21 → 0.23 s | 0.001 → 0.002 s | 9 → 13 MiB |
-| 64 trivial cases | `medium` | 0.070 → 0.063 s | 0.001 → 0.001 s | 9 → 13 MiB |
+| 1 trivial stdio case | `medium` | 0.035 → 0.014 s | 0.001 → 0.001 s | 10 → 13 MiB |
+| | `high` | 0.018 → 0.011 s | 0.010 → 0.002 s | 9 → 14 MiB |
+| | `extra_high` | 0.017 → 0.017 s | 0.010 → 0.010 s | 9 → 9 MiB |
+| 1 trivial unit test | `low` | 0.16 → 0.044 s | — | 32 → 35 MiB |
+| | `medium` | 0.15 → 0.045 s | 0.027 → 0.028 s | 27 → 34 MiB |
+| | `high` | 0.15 → 0.037 s | 0.14 → 0.028 s | 31 → 34 MiB |
+| | `extra_high` | 0.15 → 0.15 s | 0.14 → 0.14 s | 31 → 31 MiB |
+| 1 case importing torch | `extra_high` | 1.15 → 1.17 s | 1.14 → 1.16 s | 222 → 222 MiB |
+| 64 cases importing numpy | `medium` | 0.11 → 0.055 s | 0.002 → 0.002 s | 17 → 31 MiB |
+| 64 cases importing pandas | `medium` | 0.28 → 0.18 s | 0.004 → 0.010 s | 48 → 152 MiB |
+| 64 cases importing sklearn | `medium` | 0.90 → 0.19 s | 0.007 → 0.009 s | 97 → 152 MiB |
+| 64 cases importing torch | `medium` | 1.11 → 0.32 s | 0.007 → 0.016 s | 151 → 359 MiB |
+| 256 trivial cases | `high` | 0.43 → 0.35 s | 0.015 → 0.004 s | 9 → 14 MiB |
+| 4 sets of 256 trivial cases | `medium` | 0.35 → 0.23 s | 0.003 → 0.002 s | 10 → 13 MiB |
+| 64 trivial cases | `medium` | 0.061 → 0.040 s | 0.001 → 0.002 s | 10 → 13 MiB |
 
 - **A single trivial request is faster at every level but `extra_high`**,
-  and a trivial unit test 3–4× faster.
+  and a trivial unit test 3.5–4× faster.
 - **Large `medium` batches pay for forking every case.** The batch runner,
-  forked from a fork server, forks every case itself, one after the other,
-  and forking costs time proportional to the memory it inherited. From the
-  torch fork server (~10 ms per fork) a 64-case batch takes ~0.7 s, faster
-  than importing torch once (1.2 s). From the scientific one it takes
-  ~0.33 s, the same as importing pandas without fork servers and 3× faster
-  for scikit-learn. From the light one, numpy batches are faster than
-  without fork servers. From the base one, trivial batches are about as fast
-  as without fork servers (1024 cases: 0.23 s instead of 0.21 s). (With the
-  earlier light and heavy fork servers, every batch that mentioned numpy
-  took ~0.65 s.)
+  forked from a fork server, forks every case, and forking costs time
+  proportional to the memory it inherited: ~0.5 ms from the base fork
+  server, ~8 ms from the torch one. Batches of more than 16 cases are forked
+  in parallel groups of up to 16 (see the README's
+  [Isolation levels](../README.md#isolation-levels)), which halved the
+  64-case torch batch (0.61 → 0.32 s) compared with forking every case one
+  after the other. It's now 3.5× faster than importing torch once without
+  fork servers. From the scientific fork server a 64-case batch takes
+  ~0.19 s, 1.5× faster than importing pandas and 5× faster than importing
+  scikit-learn without fork servers. numpy and trivial batches are also
+  faster than without fork servers. The cases' reported CPU time is a little
+  higher than without fork servers, and than when they were forked one after
+  the other (torch: 0.013 → 0.016 s): each case starts with more inherited
+  memory to copy on write and, probably, now competes with the forks still
+  going on for the same memory.
 
-Run-to-run noise between identical runs is within ±4 % for most scenarios,
-at the default length or this one. It's larger for complex `medium` sets without fork servers (up to ±35 %:
+Run-to-run noise between identical runs is within ±4 % for most scenarios.
+It's larger for complex `medium` sets without fork servers (up to ±35 %:
 each request's batch runner imports torch while the others compete for the
-CPU), for the 64-case `medium` batches with fork servers (±10 %), and,
-at the default length, for the latency scenarios with 3 requests (±10 %).
+CPU), for the 64-case `medium` batches with fork servers (±10 %), and for
+the latency scenarios with 3 requests (±10 %).
 
 ## isolate behaviour this relies on
 

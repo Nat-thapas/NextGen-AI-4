@@ -6,14 +6,20 @@ limits with ``setrlimit`` plus a CPU/wall-time watchdog, and writes an
 isolate-style metadata file for every case. The Go side then reads each case's
 output file and metadata file.
 
+Forking costs time proportional to the memory the runner has mapped (~0.5 ms
+without heavy packages, ~8 ms with torch), so large batches are split into
+groups (see ``fork_groups``): the runner forks a helper process for each group
+but the first, and every helper forks, watches and reports its own group's
+cases, in parallel with the others.
+
 Modes (``config["mode"]``):
 
 - ``stdio``: each child runs the submission as ``__main__`` with the case's
   input file on stdin and the case's directory (``cwd``, holding its input
   files) as the working directory. stdout and stderr go to the case's output
   file.
-- ``unit``: each child runs ``pytest`` on one test function
-  (``submission_test.py::<name>``). Output goes to the case's output file. The
+- ``unit``: each child runs ``pytest`` with ``config["pytest_args"]`` on one
+  test function (``submission_test.py::<name>``). Output goes to the case's output file. The
   test itself changes into its working directory (see unit_test_module.py).
 
 Low isolation (``runner.py pytest <args>``): no config.json and no forking.
@@ -38,7 +44,9 @@ import selectors
 import signal
 import sys
 import time
+import traceback
 import typing
+import weakref
 
 STATUS_POLL_TIMEOUT = 0.1  # seconds
 TIMEOUT_CHECK_INTERVAL = 0.1  # seconds
@@ -50,6 +58,10 @@ TIMEOUT_CHECK_INTERVAL = 0.1  # seconds
 SETUP_ERROR_SIGNAL = signal.SIGUSR2
 
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
+
+# Batches with more cases than this are forked by several processes in
+# parallel (see fork_groups).
+FORK_GROUP_SIZE = 16
 
 # Top-level packages that the parent pre-imports when the code imports them.
 # Only packages that are slow to import and don't start threads at import time
@@ -111,6 +123,7 @@ class Case(typing.TypedDict, total=False):
 class Config(typing.TypedDict):
     mode: typing.Literal["stdio", "unit"]
     submission: str
+    pytest_args: list[str]  # unit mode only: pytest's options, before the test
     cases: list[Case]
 
 
@@ -237,10 +250,10 @@ def run_stdio_child(submission: typing.Any) -> typing.NoReturn:
     os._exit(0)
 
 
-def run_unit_child(case: Case) -> typing.NoReturn:
+def run_unit_child(case: Case, pytest_args: list[str]) -> typing.NoReturn:
     import pytest  # already imported by the parent; this is just a lookup
 
-    code = pytest.main(["-p", "no:cacheprovider", f"submission_test.py::{case['name']}"])
+    code = pytest.main([*pytest_args, f"submission_test.py::{case['name']}"])
     flush_stdio()
     os._exit(int(code))
 
@@ -286,8 +299,9 @@ def preimport(sources: list[str]) -> None:
 
 
 def preimport_pytest() -> None:
-    """Import pytest, its built-in plugins and the installed ones (entry points),
-    and the modules they use, so children inherit them. Best-effort.
+    """Import pytest, its built-in plugins and the modules they use, so
+    children inherit them. Best-effort. (Installed plugins aren't loaded:
+    unit tests run with plugin auto-loading off.)
 
     pytest imports the plugins in every pytest.main, not when pytest is
     imported. When this runner was forked from a fork server, they are already
@@ -295,12 +309,9 @@ def preimport_pytest() -> None:
     """
     names = list(PYTEST_PREIMPORT_MODULES)
     try:
-        import importlib.metadata
-
         from _pytest.config import default_plugins
 
         names += [f"_pytest.{name}" for name in default_plugins]
-        names += [ep.module for ep in importlib.metadata.entry_points(group="pytest11")]
     except BaseException:  # noqa: BLE001, S110  # pytest missing or changed: children import what they need
         pass
     for name in names:
@@ -309,6 +320,27 @@ def preimport_pytest() -> None:
         except BaseException:  # noqa: BLE001, S112  # the child imports it again and reports it
             continue
     flush_stdio()
+
+
+def skip_exit_finalizers() -> None:
+    """Don't run torch's library finalizers when the runner exits.
+
+    Importing torch registers ~200 ``weakref.finalize`` objects that unregister
+    its operator libraries at exit (``torch.library``'s ``_del_library``),
+    ~33 ms of CPU time that does nothing useful in a process about to exit.
+    Mirrors ``skip_exit_finalizers`` in fork_server.py, for runners that
+    imported torch themselves. (Cases exit with ``os._exit``, which doesn't
+    run them anyway.)
+    """
+    library = sys.modules.get("torch.library")
+    func = getattr(library, "_del_library", None)
+    if func is None:
+        return
+    # No public way to list them.
+    for finalizer in list(weakref.finalize._registry):  # ty: ignore[missing-attribute]
+        info = finalizer.peek()
+        if info is not None and info[1] is func:
+            finalizer.atexit = False
 
 
 def unit_sources(submission_path: str) -> list[str]:
@@ -329,6 +361,7 @@ def run_pytest(args: list[str]) -> typing.NoReturn:
     import pytest
 
     preimport(unit_sources("submission.py"))
+    skip_exit_finalizers()
     sys.exit(pytest.main(args))
 
 
@@ -361,18 +394,95 @@ def main() -> None:
         preimport_pytest()
         preimport(unit_sources(config["submission"]))
 
+    skip_exit_finalizers()
+
     # Move everything allocated so far (mostly the pre-imported packages) out of
     # the garbage collector's reach. Otherwise a collection in a child walks
     # all of these inherited objects and writes to them, which copies their
     # memory pages: up to a few hundred ms of CPU time per case with torch.
     gc.freeze()
 
+    pytest_args = config.get("pytest_args", [])
+    groups = fork_groups(len(cases))
+    mine = [groups[0]]  # the groups this process forks itself
+    helpers = []
+    for group in groups[1:]:
+        try:
+            pid = os.fork()
+        except OSError:  # e.g. the processes limit after all: fork them here
+            mine.append(group)
+            continue
+        if pid == 0:  # Helper process: runs its group, then exits
+            helper = os.getpid()
+            try:
+                run_cases(mode, cases, group, submission, pytest_args)
+            except BaseException:  # its unfinished cases get no metadata (IE)
+                if os.getpid() != helper:
+                    # A case process (e.g. its SystemExit): the interpreter
+                    # handles it, as for the runner's own cases.
+                    raise
+                traceback.print_exc()
+                flush_stdio()
+                os._exit(1)
+            flush_stdio()
+            os._exit(0)
+        helpers.append(pid)
+    run_cases(mode, cases, [i for group in mine for i in group], submission, pytest_args)
+    for pid in helpers:
+        os.waitpid(pid, 0)
+
+
+def fork_groups(count: int) -> list[range]:
+    """Split the cases into the groups that are forked in parallel.
+
+    Up to FORK_GROUP_SIZE cases per group, in as many groups as needed. Each
+    group but the first gets a helper process, which counts towards the
+    set's processes limit (RLIMIT_NPROC counts every process of the sandbox
+    user). The request only has to allow the runner plus one process per case,
+    so there are only as many groups as the limit leaves room for: with a
+    tight limit, the runner forks every case itself.
+    """
+    wanted = -(-count // FORK_GROUP_SIZE)
+    groups = max(1, min(wanted, 1 + spare_processes(count)))
+    size, extra = divmod(count, groups)
+    result = []
+    start = 0
+    for g in range(groups):
+        end = start + size + (1 if g < extra else 0)
+        result.append(range(start, end))
+        start = end
+    return result
+
+
+def spare_processes(count: int) -> int:
+    """How many more processes the sandbox user can start besides count cases.
+
+    The sandbox user's other processes are this runner and, when it was
+    forked from a fork server, the anchor: count both. (/proc can't tell:
+    isolate's hides other processes that look like root's, which the
+    non-dumpable runner and anchor do.)
+    """
+    soft, _ = resource.getrlimit(resource.RLIMIT_NPROC)
+    if soft == resource.RLIM_INFINITY:
+        return count
+    return soft - 2 - count
+
+
+def run_cases(
+    mode: str,
+    cases: list[Case],
+    indices: typing.Sequence[int],
+    submission: typing.Any,
+    pytest_args: list[str],
+) -> None:
+    """Fork the given cases, watch their limits and write their metadata."""
     # Note: the selector's file descriptor is inherited by every child, which
     # is why the Go side adds 1 to each case's open-file limit.
     selector = selectors.DefaultSelector()
     executions: dict[int, Execution] = {}
 
-    for idx, case in enumerate(cases):
+    for idx in indices:
+        case = cases[idx]
         pid = os.fork()
 
         if pid == 0:  # Child process
@@ -386,7 +496,7 @@ def main() -> None:
             if mode == "stdio":
                 run_stdio_child(submission)
             else:
-                run_unit_child(case)
+                run_unit_child(case, pytest_args)
 
         executions[idx] = Execution(idx, pid, time.monotonic())
 

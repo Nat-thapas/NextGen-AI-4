@@ -69,6 +69,34 @@ func (e *execution) unitTestFiles(tests []unitTest) (map[string]sandbox.ExecFile
 
 func testName(i int) string { return fmt.Sprintf("test_%d", i) }
 
+// batchRunnerName is the batch runner's file name in the box (in medium
+// batches, and in low sets, where it pre-imports and runs pytest).
+const batchRunnerName = "runner.py"
+
+// pytestOptions are the options every unit test's pytest run gets, before its
+// arguments. Besides the cache (nothing to reuse between runs), they disable
+// built-in plugins that unit tests can't use: test functions take no
+// arguments, so no test can request a fixture (monkeypatch, tmpdir, recwarn
+// and subtests only provide fixtures), and nothing uses the rest. (legacypath
+// stays: pytest-json-report uses its Session.fspath.) Each plugin costs time in every pytest run, to register its hooks
+// and look for fixtures: these took ~3 ms. pytest.MonkeyPatch, pytest.warns
+// and the like still work, as they don't need their plugin. Unknown names are
+// ignored, so older pytest versions are fine.
+var pytestOptions = []string{
+	"-p", "no:cacheprovider",
+	"-p", "no:pastebin", "-p", "no:junitxml", "-p", "no:doctest",
+	"-p", "no:setuponly", "-p", "no:setupplan", "-p", "no:stepwise",
+	"-p", "no:unittest", "-p", "no:debugging",
+	"-p", "no:monkeypatch", "-p", "no:tmpdir", "-p", "no:recwarn", "-p", "no:subtests",
+}
+
+// unitEnvVars are added to the sandbox environment of unit sets. Without
+// plugin auto-loading, pytest doesn't scan every installed distribution for
+// plugins (entry points) and doesn't load the installed ones, which took
+// ~11 ms per pytest run. low sets load pytest-json-report explicitly. (The
+// variable works with every pytest version, unlike --disable-plugin-autoload.)
+var unitEnvVars = map[string]string{"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+
 // unitSources returns the code of a unit set's cases: the submission and the
 // test scripts.
 func unitSources(submission string, cases []ExecUnitCase) []string {
@@ -105,7 +133,7 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 	}
 	// The batch runner pre-imports the heavy packages the code imports, then
 	// runs pytest in its own process (see helpers/python/batch_runner.py).
-	paths["runner.py"] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
+	paths[batchRunnerName] = sandbox.ExecFilePath{Path: Config.Path.BatchRunner, Perm: 0644}
 	if e.data.ColoredDiagnostics {
 		paths["conftest.py"] = sandbox.ExecFilePath{Path: Config.Path.UnitColorConfTest, Perm: 0644}
 	}
@@ -119,7 +147,7 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 
 	options := sandbox.ExecOptions{
 		StdioMode:         "file", // captured so the output limit can be detected
-		Env:               e.env,
+		Env:               e.unitEnv,
 		InputFileContents: files,
 		InputFilePaths:    paths,
 		OutputFilePaths: map[string]sandbox.ExecFilePath{
@@ -129,13 +157,14 @@ func (e *execution) runUnitSet(ctx context.Context, setIdx int, set ExecUnitSet)
 	}
 	inputs.apply(&options)
 
-	argv := []string{
-		"runner.py", "pytest",
-		"-p", "no:cacheprovider",
+	argv := []string{batchRunnerName, "pytest"}
+	argv = append(argv, pytestOptions...)
+	argv = append(argv,
+		"-p", "pytest_jsonreport.plugin", // not auto-loaded (see unitEnvVars)
 		"--json-report", "--json-report-file=report.json",
 		"--json-report-omit", "collectors", "log", "traceback", "streams", "warnings", "keywords",
 		"submission_test.py",
-	}
+	)
 	res, err := sandbox.Execute(ctx, e.pythonCommand(&options, argv, true, unitSources(e.data.Submission, set.Cases)...), options)
 	if err != nil {
 		if isFatal(ctx, err) {
@@ -272,7 +301,7 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, se
 
 	options := sandbox.ExecOptions{
 		StdioMode:         "file",
-		Env:               e.env,
+		Env:               e.unitEnv,
 		InputFileContents: files,
 		InputFilePaths:    paths,
 		OutputFilePaths: map[string]sandbox.ExecFilePath{
@@ -284,7 +313,7 @@ func (e *execution) runUnitCase(ctx context.Context, setIdx int, caseIdx int, se
 	inputs.add("", mergeFiles(set.Files, c.Files))
 	inputs.apply(&options)
 
-	argv := []string{"-m", "pytest", "-p", "no:cacheprovider", "submission_test.py"}
+	argv := append(append([]string{"-m", "pytest"}, pytestOptions...), "submission_test.py")
 	command := append([]string{e.pythonPath, "-IBu"}, argv...)
 	if forkServer {
 		command = e.pythonCommand(&options, argv, true, e.data.Submission, c.Script)

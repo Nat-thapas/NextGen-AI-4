@@ -124,6 +124,7 @@ type batchCase struct {
 type batchConfig struct {
 	Mode       string      `json:"mode"` // "stdio" or "unit"
 	Submission string      `json:"submission"`
+	PytestArgs []string    `json:"pytest_args,omitempty"` // unit mode: pytest's options, before the test
 	Cases      []batchCase `json:"cases"`
 }
 

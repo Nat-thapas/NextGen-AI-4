@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -135,12 +136,17 @@ func StartForkServers(ctx context.Context) error {
 			env["MPLCONFIGDIR"] = abs
 		}
 	}
+	scripts := map[string]string{}
+	if runner, err := filepath.Abs(Config.Path.BatchRunner); err == nil {
+		scripts[path.Join(sandbox.InjectCwd, batchRunnerName)] = runner
+	}
 	return forkserver.Start(ctx, forkserver.Options{
 		Versions: Config.Versions,
 		Python:   func(version string) string { return strings.ReplaceAll(Config.Path.Python, "{version}", version) },
 		Env:      env,
 		Dir:      dir,
 		Workers:  sandbox.Config.Concurrency.Limit,
+		Scripts:  scripts,
 		Probe:    probeForkServer(dir),
 	})
 }

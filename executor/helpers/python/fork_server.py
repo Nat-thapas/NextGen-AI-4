@@ -10,10 +10,12 @@ mechanism and its security properties.
 Processes:
 
 - The **zygotes**, one per kind, form a chain (see ``PACKAGES``): this
-  script's main process is the base one. Each imports its kind's packages,
-  freezes the garbage collector, forks the next kind's zygote (which imports
-  more on top), then opens its listening socket and forks its workers. It
-  then only restarts workers that die, and reaps the jobs they leave behind.
+  script's main process is the base one. Each imports its kind's packages
+  (the base one also compiles the ``--script`` programs and warms up the
+  compiler, see ``preload_scripts``), freezes the garbage collector, forks
+  the next kind's zygote (which imports more on top), then opens its
+  listening socket and forks its workers. It then only restarts workers that
+  die, and reaps the jobs they leave behind.
   It never runs a job, so it stays in the same state for its whole life.
 - Each **worker** accepts one connection at a time from the executor. A
   connection carries one job (JSON) plus the file descriptors of a sandbox
@@ -51,6 +53,7 @@ import time
 import traceback
 import types
 import typing
+import weakref
 
 # Packages to import, by fork server kind. The kinds form a chain, lightest
 # first: each kind's zygote is forked from the previous one's after its
@@ -168,6 +171,10 @@ KEYCTL_JOIN_SESSION_KEYRING = 1
 SYS_KEYCTL = 250  # x86_64
 
 libc = ctypes.CDLL(None, use_errno=True)
+# Look the functions up here: ctypes creates a function object on first
+# attribute access, which jobs would otherwise each do again.
+libc.prctl  # noqa: B018
+libc.syscall  # noqa: B018
 
 
 class Limit(typing.TypedDict):
@@ -211,19 +218,83 @@ def preimport(names: list[str]) -> list[str]:
 
 
 def preimport_pytest_plugins() -> list[str]:
-    """Import pytest's built-in plugins and the installed ones (entry points),
-    which pytest imports in every pytest.main, not when pytest is imported.
-    Returns the ones that failed."""
+    """Import pytest's built-in plugins, which pytest imports in every
+    pytest.main, not when pytest is imported. (Installed plugins aren't
+    loaded: unit tests run with plugin auto-loading off. low sets load
+    pytest-json-report, which is in LIGHT_PACKAGES.) Returns the ones that
+    failed."""
     try:
-        import importlib.metadata
-
         from _pytest.config import default_plugins
 
         names = [f"_pytest.{name}" for name in default_plugins]
-        names += [ep.module for ep in importlib.metadata.entry_points(group="pytest11")]
     except BaseException as exc:  # noqa: BLE001  # pytest missing or changed: jobs import what they need
         return [f"pytest plugins: {type(exc).__name__}: {exc}"]
     return preimport(names)
+
+
+def skip_exit_finalizers() -> None:
+    """Don't run torch's library finalizers at exit.
+
+    Importing torch registers ~200 ``weakref.finalize`` objects that unregister
+    its operator libraries when the interpreter exits (``torch.library``'s
+    ``_del_library``). Running them took ~33 ms of CPU time at the end of every
+    job, even a trivial one, which counted towards the job's reported time.
+    A job exits right after them, so they do nothing useful. Finalizers created
+    by the job itself still run.
+    """
+    library = sys.modules.get("torch.library")
+    func = getattr(library, "_del_library", None)
+    if func is None:
+        return
+    # No public way to list them.
+    for finalizer in list(weakref.finalize._registry):  # ty: ignore[missing-attribute]
+        info = finalizer.peek()
+        if info is not None and info[1] is func:
+            finalizer.atexit = False
+
+
+# Programs (helper scripts the executor puts in the box) that jobs run often:
+# path in the box -> (source, code). See preload_scripts.
+SCRIPTS: dict[str, tuple[bytes, types.CodeType]] = {}
+
+
+def preload_scripts(scripts: list[tuple[str, str]]) -> list[str]:
+    """Compile each script (path in the box, path here), and run its module
+    body once under another name than ``__main__``, which imports what it
+    imports. A job whose program is the same file (same path and content)
+    runs the compiled code instead of compiling it again: compiling the batch
+    runner took ~3.6 ms per batch. The scripts must do nothing at import time
+    but define things (e.g. guard their main code with
+    ``if __name__ == "__main__"``). Returns the ones that failed."""
+    failed = []
+    for index, (box_path, path) in enumerate(scripts):
+        try:
+            with open(path, "rb") as f:
+                source = f.read()
+            code = compile(source, box_path, "exec")
+            module = types.ModuleType(f"_fork_server_script_{index}")
+            module.__file__ = box_path
+            exec(code, module.__dict__)  # noqa: S102  # our own helper script
+            SCRIPTS[box_path] = (source, code)
+        except BaseException as exc:  # noqa: BLE001  # jobs then compile it themselves
+            failed.append(f"script {path}: {type(exc).__name__}: {exc}")
+    return failed
+
+
+def warm_up_compiler() -> None:
+    """Compile something once, so that jobs don't each set up the compiler.
+
+    CPython sets up some of its compiler's state on the first compile in a
+    process. A zygote that only imported modules from .pyc files never
+    compiled anything, and the first compile in each of its jobs touched ~80
+    more memory pages (~0.9 ms, mostly copy-on-write faults) than in a zygote
+    that had.
+    """
+    compile(
+        "def f(a, *b, **c):\n    return [x for x in a if x] or {**c}\nclass C: pass\n",
+        "<warm-up>",
+        "exec",
+    )
 
 
 def thread_count() -> int:
@@ -240,6 +311,13 @@ def main() -> None:
         help="a kind of zygote to start and its socket, in chain order (lightest first)",
     )
     parser.add_argument("--workers", type=int, required=True)
+    parser.add_argument(
+        "--script",
+        action="append",
+        default=[],
+        metavar="BOX_PATH=PATH",
+        help="a program jobs run often, to compile once (see preload_scripts)",
+    )
     args = parser.parse_args()
     tiers = [tuple(tier.split(":", 1)) for tier in args.tier]
     kinds = [kind for kind, _ in tiers]
@@ -248,7 +326,8 @@ def main() -> None:
 
     # Die with the executor (the executor also stops the zygotes on shutdown).
     libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
-    zygote(tiers, 0, args.workers)
+    scripts = [tuple(script.split("=", 1)) for script in args.script]
+    zygote(tiers, 0, args.workers, scripts)
 
 
 def report(message: dict[str, typing.Any]) -> None:
@@ -256,9 +335,15 @@ def report(message: dict[str, typing.Any]) -> None:
     print(json.dumps(message), flush=True)
 
 
-def zygote(tiers: list[tuple[str, str]], index: int, workers_count: int) -> typing.NoReturn:
-    """Runs the zygote of tiers[index]: imports its packages, forks the next
-    tier's zygote, then serves jobs on its socket."""
+def zygote(
+    tiers: list[tuple[str, str]],
+    index: int,
+    workers_count: int,
+    scripts: list[tuple[str, str]],
+) -> typing.NoReturn:
+    """Runs the zygote of tiers[index]: imports its packages (the first one
+    also preloads the scripts), forks the next tier's zygote, then serves jobs
+    on its socket."""
     kind, socket_path = tiers[index]
     # Adopt the jobs of workers that die, so they're reaped (below). A job
     # left as a zombie would keep its sandbox's pid namespace alive, and
@@ -270,6 +355,11 @@ def zygote(tiers: list[tuple[str, str]], index: int, workers_count: int) -> typi
     failed = preimport(PACKAGES[kind])
     if kind == "light":
         failed += preimport_pytest_plugins()
+    if index == 0:
+        # The next tiers inherit both.
+        failed += preload_scripts(scripts)
+        warm_up_compiler()
+    skip_exit_finalizers()
     # Buffered output would be written again by every forked process.
     sys.stdout.flush()
     sys.stderr.flush()
@@ -299,7 +389,7 @@ def zygote(tiers: list[tuple[str, str]], index: int, workers_count: int) -> typi
                 libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
                 if os.getppid() != parent:  # the parent died before prctl
                     os._exit(1)
-                zygote(tiers, index + 1, workers_count)
+                zygote(tiers, index + 1, workers_count, scripts)
             except BaseException:  # noqa: BLE001  # never return into the parent's code
                 traceback.print_exc()
                 os._exit(1)
@@ -540,12 +630,13 @@ def drop_privileges(uid: int, gid: int) -> None:
         raise RuntimeError("failed to switch to the sandbox user")
     if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS)")
-    # Switching from root clears the capabilities; check anyway.
-    with open("/proc/self/status", "r", encoding="ascii") as f:
+    # Switching from root clears the capabilities; check anyway. (Read as
+    # bytes: decoding it as text made each job import encodings.ascii, ~1 ms.)
+    with open("/proc/self/status", "rb") as f:
         for line in f:
-            key, _, value = line.partition(":")
-            if key in ("CapPrm", "CapEff", "CapAmb") and int(value, 16) != 0:
-                raise RuntimeError(f"{key} is not empty after switching users")
+            key, _, value = line.partition(b":")
+            if key in (b"CapPrm", b"CapEff", b"CapAmb") and int(value, 16) != 0:
+                raise RuntimeError(f"{key.decode()} is not empty after switching users")
 
 
 def redirect_stdio(job: Job, fds: list[int]) -> None:
@@ -639,7 +730,11 @@ def run_program(argv: list[str]) -> int:
             module.__cached__ = None  # ty: ignore[missing-attribute]
             module.__loader__ = importlib.machinery.SourceFileLoader("__main__", filename)
         sys.modules["__main__"] = module
-        code = compile(source, filename, "exec")
+        preloaded = SCRIPTS.get(filename)
+        if preloaded is not None and preloaded[0] == source:
+            code = preloaded[1]
+        else:
+            code = compile(source, filename, "exec")
         exec(code, module.__dict__)  # noqa: S102  # running the program is the point
     except SystemExit as exc:
         return exit_code(exc)

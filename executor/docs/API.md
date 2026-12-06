@@ -138,6 +138,16 @@ Things to know when writing scripts:
   level), **every test fails** with `RE`, and each test's `output` shows the
   real error.
 - Scripts are separate functions: variables don't carry over between tests.
+- Test functions take no arguments, so they can't use pytest fixtures
+  (`tmp_path`, `capsys`, `monkeypatch`, …). pytest runs without plugin
+  auto-loading (installed plugins aren't loaded; `low` loads
+  pytest-json-report itself) and without the built-in plugins only fixtures or
+  unused features need (`-p no:...` for cacheprovider, pastebin, junitxml,
+  doctest, setuponly, setupplan, stepwise, unittest, debugging, monkeypatch,
+  tmpdir, recwarn and subtests; `pytestOptions` in
+  `src/handlers/python/unit.go`). Each plugin costs time in every pytest run.
+  Helpers that don't need their plugin still work, e.g. `pytest.raises`,
+  `pytest.warns`, `pytest.approx` and `pytest.MonkeyPatch()`.
   With `low`, tests do share one interpreter, so module-level state in
   `submission` persists from one test to the next.
 - Scripts run in a sandbox with no network and only the standard library plus
@@ -250,7 +260,10 @@ fields get the default for that context.
     cases' defaults too.
   - The set's `processes` must be at least the number of cases in a batch
     plus 1 (`min(cases, 64) + 1`), for the batch runner and one process per
-    case. The default of 128 always is.
+    case. The default of 128 always is. A batch of more than 16 cases is
+    forked faster by up to 3 helper processes running in parallel, which the
+    runner only starts if the limit leaves room for them (the default always
+    does); with a tighter limit, it forks every case itself.
   - The set's `open_files` must also leave room for the batch runner, which
     keeps one file descriptor open per case of the batch, plus the ones
     Python itself uses. This isn't checked: if it's too low, the cases get
@@ -278,7 +291,7 @@ that imports the library, including ~0.01 s to start Python, on an idle
 
 | Library | numpy | scipy | pandas | opencv | scikit-learn | torch | torchvision |
 |---|---|---|---|---|---|---|---|
-| CPU time | 0.07 s | 0.08 s | 0.26 s | 0.09 s | 0.9 s | 1.2 s | 2.3 s |
+| CPU time | 0.06 s | 0.08 s | 0.24 s | 0.09 s | 0.9 s | 1.2 s | 2.2 s |
 
 In `extra_high`, every case pays this cost: 10 cases importing torchvision
 take up to ~3.5 s of CPU time each (24-core machine, defaults). In `low`,
@@ -352,12 +365,12 @@ and `high` measures like `extra_high`.
 >   | torch | 5.19 s → 1.17 s | 1.86 s → 0.005 s |
 >
 >   With fork servers, the batch runner starts with them already imported,
->   and what remains is forking each case from a larger process: ~0.09 s for
->   numpy, ~0.33 s for pandas and scikit-learn, ~0.7 s for torch (see
+>   and what remains is forking each case from a larger process: ~0.06 s for
+>   numpy, ~0.19 s for pandas and scikit-learn, ~0.3 s for torch (see
 >   [FORK_SERVER.md § Performance](FORK_SERVER.md#performance)).
 >
 >   For unit sets, the runner also always pre-imports pytest, its built-in
->   and installed plugins and the modules they use, which every case's
+>   plugins and the modules they use, which every case's
 >   `pytest.main` would otherwise import: ~0.1 s less CPU time per case.
 >
 > - The set-level `time.cpu` only counts the batch runner itself (including

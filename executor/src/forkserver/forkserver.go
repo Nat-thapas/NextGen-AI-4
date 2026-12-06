@@ -79,6 +79,10 @@ type Options struct {
 	Dir string
 	// Workers is the number of jobs each fork server can run at once.
 	Workers int
+	// Scripts are programs jobs run often, by path inside the box (as jobs
+	// name them) to path here. The fork servers compile them once, and run
+	// the compiled code for jobs whose program is the same file.
+	Scripts map[string]string
 	// Probe checks a fork server that has started, by running a job with it.
 	// A failure disables the fork server.
 	Probe func(ctx context.Context, s *Server) error
@@ -313,6 +317,9 @@ func (c *chain) runOnce(ctx context.Context, script string) error {
 	args := []string{"-IBu", script, "--workers", fmt.Sprint(c.opts.Workers)}
 	for _, s := range c.servers {
 		args = append(args, "--tier", string(s.Kind)+":"+s.socket)
+	}
+	for _, boxPath := range slices.Sorted(maps.Keys(c.opts.Scripts)) {
+		args = append(args, "--script", boxPath+"="+c.opts.Scripts[boxPath])
 	}
 	cmd := exec.Command(c.python, args...)
 	cmd.Dir = c.opts.Dir

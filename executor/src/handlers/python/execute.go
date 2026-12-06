@@ -30,6 +30,7 @@ type execution struct {
 	data       ExecData
 	pythonPath string
 	env        map[string]string
+	unitEnv    map[string]string // env plus unitEnvVars, for unit sets
 	result     ExecResult
 }
 
@@ -147,6 +148,8 @@ func newExecution(data ExecData) *execution {
 	} else {
 		maps.Copy(e.env, map[string]string{"PYTHON_COLORS": "0", "PY_COLORS": "0", "NO_COLOR": "1"})
 	}
+	e.unitEnv = maps.Clone(e.env)
+	maps.Copy(e.unitEnv, unitEnvVars)
 	return e
 }
 

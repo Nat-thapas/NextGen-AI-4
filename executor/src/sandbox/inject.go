@@ -24,6 +24,9 @@ import (
 // done, the executor closes the socket; the anchor exits, so isolate ends the
 // run and kills whatever the program left behind.
 
+// InjectCwd is the working directory of injected programs, inside the box.
+const InjectCwd = "/box"
+
 // InjectFDNames are the file descriptors the anchor sends, in this order.
 var InjectFDNames = []string{"ipc", "uts", "net", "pid", "mnt", "root", "stdout", "stderr"}
 
@@ -136,7 +139,7 @@ func (b box) runInjected(ctx context.Context, stdinFile string, options ExecOpti
 	job := InjectJob{
 		Argv:  options.InjectArgv,
 		Env:   options.Env,
-		Cwd:   "/box",
+		Cwd:   InjectCwd,
 		Stdin: stdinFile,
 		Limit: options.Limit,
 		UID:   uid,

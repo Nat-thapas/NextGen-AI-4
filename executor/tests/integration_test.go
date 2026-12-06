@@ -562,6 +562,48 @@ func TestStdioMediumBatchLimit(t *testing.T) {
 	}
 }
 
+// Batches of more than 16 cases are forked by helper processes in parallel
+// groups, when the set's processes limit leaves room for them. Every case
+// keeps its own limits and result, also with the smallest processes limit
+// allowed (the runner plus one per case), where there's no room for helpers.
+func TestMediumForkGroups(t *testing.T) {
+	const n = 40
+	submission := "import sys\nn = int(input())\nif n == 30:\n    while True:\n        pass\nif n == 35:\n    sys.exit(3)\nprint(n * 2)"
+	cases := make([]map[string]any, n)
+	tests := make([]map[string]any, n)
+	for i := range cases {
+		cases[i] = withLimit(input(fmt.Sprintf("%d\n", i)), map[string]any{"time": map[string]any{"cpu": 1}})
+		tests[i] = script(fmt.Sprintf("assert %d %% 2 == 0", i))
+	}
+	for _, processes := range []int{128, n + 1} {
+		t.Run(fmt.Sprintf("processes=%d", processes), func(t *testing.T) {
+			setLimit := map[string]any{"processes": processes, "time": map[string]any{"cpu": 15}}
+			res := mustExecute(t, defaultServer, stdioRequest(submission, "medium", setLimit, cases...))
+			for i, r := range res.StdioSets[0] {
+				switch i {
+				case 30:
+					expectStatus(t, r, "TLE")
+				case 35:
+					expectStatus(t, r, "RE")
+					if r.ExitCode != 3 {
+						t.Errorf("case 35: exit_code = %d, want 3", r.ExitCode)
+					}
+				default:
+					if r.Status != "OK" || r.Output != fmt.Sprintf("%d\n", i*2) {
+						t.Errorf("stdio case %d: %+v", i, r)
+					}
+				}
+			}
+			unit := mustExecute(t, defaultServer, unitRequest("", "medium", setLimit, tests...))
+			for i, r := range unit.UnitSets[0] {
+				if r.Passed == nil || *r.Passed != (i%2 == 0) {
+					t.Errorf("unit case %d: %+v", i, r)
+				}
+			}
+		})
+	}
+}
+
 func TestUnit(t *testing.T) {
 	submission := "def add(a, b):\n    return a + b\n"
 	for _, level := range []string{"low", "medium", "high", "extra_high"} {

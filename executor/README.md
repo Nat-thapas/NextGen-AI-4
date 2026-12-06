@@ -104,7 +104,7 @@ The service is Linux-only, because isolate is Linux-only.
 | **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
 | Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.13`). |
 | Extra Python packages | Optional; anything submissions should be able to import (the Docker image includes numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, torch and torchvision). Same visibility rules as the next row. |
-| `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
+| `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). Other installed pytest plugins aren't used: unit tests run with plugin auto-loading off (see [docs/API.md § Unit sets](docs/API.md#unit-sets)). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
 
 ### Matching your isolate install
 
@@ -185,7 +185,7 @@ precedence. All values are read **once at startup**.
 | `INPUT_FILE_MODE` | `mount` | How [input files](#input-files) get into the sandbox: `mount` (read-only bind mounts, checked at startup) or `copy` (read-only copies in the box). Any other value aborts startup. |
 | `PYTHON_PATH` | `/usr/bin/python{version}` | Interpreter path template. `{version}` is replaced by the request's `version`. |
 | `PYTHON_AVAILABLE_VERSIONS` | `3.13` | Comma-separated list of accepted `version` values (no spaces). |
-| `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit); also pre-imports packages for low-isolation unit sets. |
+| `PYTHON_BATCH_RUNNER_SCRIPT` | `./helpers/python/batch_runner.py` | Runner for medium-isolation sets (stdio and unit); also pre-imports packages for low-isolation unit sets. The [fork servers](docs/FORK_SERVER.md#startup-work-done-once) compile it once at startup. |
 | `PYTHON_UNIT_TEST_MODULE_SCRIPT` | `./helpers/python/unit_test_module.py` | Test module that turns unit-test scripts into pytest tests. |
 | `PYTHON_UNIT_COLOR_CONFTEST_SCRIPT` | `./helpers/python/unit_color_conftest.py` | `conftest.py` that colours failure reports in low-isolation unit sets when `colored_diagnostics` is on. |
 | `PYTHON_FORK_SERVER` | `on` | `on` or `off`: whether to start [fork servers](docs/FORK_SERVER.md) (base, light, scientific and torch, per Python version). They need the executor to run as root; otherwise they turn themselves off and programs start a new interpreter. Any other value aborts startup. |
@@ -247,7 +247,7 @@ Authorization: Bearer <key>
 | Level | Stdio sets | Unit sets | How it runs |
 |---|:-:|:-:|---|
 | `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) The heavy packages the code uses are imported before the tests start, as in `medium`, so the first test that uses one isn't charged for importing it. |
-| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
+| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case (batches of more than 16 cases in parallel groups of up to 16, each forked by its own helper process, when the set's `processes` limit leaves room) and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
 | `high` | ✅ | ✅ | **One sandbox per case**, with the program forked from a fork server: it starts with the heavy packages already imported. Cases are fully isolated from each other, but `time` doesn't include importing those packages and `memory` includes the fork server's memory. |
 | `extra_high` | ✅ | ✅ | **One sandbox and a new interpreter per case.** Slowest, but the most accurate measurements: use it when `time` or `memory` matters. |
 
@@ -302,8 +302,8 @@ cache into the sandbox, one mount per file and case.
 - Nothing is copied into the box root, so input files don't use box (tmpfs)
   space, and all sandboxes share one copy in the page cache.
 - Setting up the mounts costs about 0.05 ms per file per case: a 64-case
-  `medium` batch with 32 files per case takes about 0.11 s longer (0.17 s
-  instead of 0.063 s, see [Benchmarking](#benchmarking)).
+  `medium` batch with 32 files per case takes about 0.11 s longer (0.15 s
+  instead of 0.040 s, see [Benchmarking](#benchmarking)).
 - A program can't modify, replace, rename or delete an input file, or make it
   writable. Writing fails (`PermissionError`, or `OSError` with `EROFS` when
   opening with `"w"`, which truncates), and `chmod`, `unlink`,
@@ -484,7 +484,7 @@ go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off -config on -markdow
 go run ./bench -list                      # list the scenarios
 go run ./bench -run 'simple|single'       # only matching scenarios
 go run ./bench -scale 0.3                 # shorter runs, for a quick check
-go run ./bench -scale 2                   # longer runs, for the docs or small differences
+go run ./bench -scale 2                   # longer runs, for small differences
 go run ./bench -report /tmp/after.json -markdown   # re-print saved results, as Markdown tables
 ```
 
@@ -541,8 +541,8 @@ To compare two versions:
   duration of each test, and `memory` is the peak of the whole run.
 
 `bench/results/docs.json` is the run behind the numbers in the docs, made
-with `go run ./bench -compose -scale 2 -config off:EXECUTOR_FORK_SERVER=off
--config on -out bench/results/docs.json` (the default configuration is `on`;
+with `go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off
+-config on -out bench/results/docs.json` (plus a `-note`) (the default configuration is `on`;
 the `off` run is for the comparison in docs/FORK_SERVER.md).
 `go run ./bench -report bench/results/docs.json -markdown` prints it as
 Markdown tables. When you refresh the docs' numbers, replace it with the new
