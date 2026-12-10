@@ -26,7 +26,7 @@ type ConfigType struct {
 var Config = ConfigType{
 	Enabled:      env.GetMappedEnvWithDefault("PYTHON_FORK_SERVER", true, map[string]bool{"on": true, "off": false}),
 	Script:       env.GetEnvWithDefault("PYTHON_FORK_SERVER_SCRIPT", "./helpers/python/fork_server.py"),
-	Anchor:       env.GetEnvWithDefault("PYTHON_FORK_SERVER_ANCHOR", "/usr/local/libexec/nextgen-executor/anchor"),
+	Anchor:       env.GetEnvWithDefault("PYTHON_FORK_SERVER_ANCHOR", "/usr/local/libexec/nextgen-ai-executor/anchor"),
 	StartTimeout: env.GetDurationEnvWithDefault("PYTHON_FORK_SERVER_START_TIMEOUT", 120*time.Second),
 	HugePages:    env.GetMappedEnvWithDefault("PYTHON_FORK_SERVER_HUGE_PAGES", true, map[string]bool{"on": true, "off": false}),
 }

@@ -457,7 +457,7 @@ stateDiagram-v2
   the Docker image, where isolate needs it anyway). The anchor must be built
   (`gcc -static -O2 -o anchor helpers/anchor/anchor.c`) and installed in a
   directory visible inside the sandbox, at `PYTHON_FORK_SERVER_ANCHOR`
-  (default `/usr/local/libexec/nextgen-executor/anchor`). The Docker image
+  (default `/usr/local/libexec/nextgen-ai-executor/anchor`). The Docker image
   does both. Without it, the fork servers turn themselves off. The seccomp profile must
   allow `setns`, `chroot`, `pidfd_open` and `close_range`, and `madvise` for
   [huge pages](#huge-pages) (the provided `docker/seccomp.json` does).

@@ -70,7 +70,7 @@ services:
     security_opt:
       - no-new-privileges:true
       - seccomp=./docker/seccomp.json
-      - apparmor=${EXECUTOR_APPARMOR_PROFILE:-nextgen-executor}
+      - apparmor=${EXECUTOR_APPARMOR_PROFILE:-nextgen-ai-executor}
 
     # Keep the directories written on every execution in RAM instead of the
     # container's overlay filesystem:

@@ -93,7 +93,7 @@ python3 docker/generate_seccomp.py path/to/default.json
 
 ```yaml
 security_opt:
-  - apparmor=nextgen-executor
+  - apparmor=nextgen-ai-executor
 ```
 
 On hosts with AppArmor (Ubuntu, Debian, SUSE), Docker applies its
@@ -110,7 +110,7 @@ The profile must be loaded on the **host** before the container starts:
 ```bash
 sudo apparmor_parser -r -W docker/apparmor-profile
 # to load it at boot:
-sudo cp docker/apparmor-profile /etc/apparmor.d/nextgen-executor
+sudo cp docker/apparmor-profile /etc/apparmor.d/nextgen-ai-executor
 ```
 
 - Hosts without AppArmor (e.g. WSL2, Fedora/RHEL with SELinux) ignore the

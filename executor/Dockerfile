@@ -75,7 +75,7 @@ RUN MPLCONFIGDIR=/opt/executor/matplotlib-cache python3 -c "import matplotlib.py
 COPY helpers ./helpers
 COPY --from=build /out/executor ./executor
 # Under /usr, which isolate makes visible (read-only) inside the sandbox.
-COPY --from=build /out/anchor /usr/local/libexec/nextgen-executor/anchor
+COPY --from=build /out/anchor /usr/local/libexec/nextgen-ai-executor/anchor
 
 ENV HOST=0.0.0.0 \
     PORT=6173 \

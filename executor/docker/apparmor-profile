@@ -11,12 +11,12 @@
 #
 #     sudo apparmor_parser -r -W docker/apparmor-profile
 #
-# and run the container with:  --security-opt apparmor=nextgen-executor
+# and run the container with:  --security-opt apparmor=nextgen-ai-executor
 # (see docker-compose.yml). Hosts without AppArmor ignore this profile.
 
 #include <tunables/global>
 
-profile nextgen-executor flags=(attach_disconnected,mediate_deleted) {
+profile nextgen-ai-executor flags=(attach_disconnected,mediate_deleted) {
   #include <abstractions/base>
 
   network,
@@ -94,8 +94,8 @@ profile nextgen-executor flags=(attach_disconnected,mediate_deleted) {
   signal (receive) peer=docker-default,
   # Container processes may send signals amongst themselves (isolate kills
   # sandboxed processes on timeout and cleanup).
-  signal (send,receive) peer=nextgen-executor,
-  signal (send,receive) peer=nextgen-executor//&unconfined,
-  ptrace (trace,tracedby,read,readby) peer=nextgen-executor,
-  ptrace (trace,tracedby,read,readby) peer=nextgen-executor//&unconfined,
+  signal (send,receive) peer=nextgen-ai-executor,
+  signal (send,receive) peer=nextgen-ai-executor//&unconfined,
+  ptrace (trace,tracedby,read,readby) peer=nextgen-ai-executor,
+  ptrace (trace,tracedby,read,readby) peer=nextgen-ai-executor//&unconfined,
 }
