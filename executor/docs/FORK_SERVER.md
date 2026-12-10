@@ -259,6 +259,12 @@ anything (`collapse_huge_pages` in `fork_server.py`):
   everything works as with `off`. The ready message logged at startup
   (`forkserver: started ... hugePages=<bytes>`) shows how much each zygote
   got.
+- **Smaller huge pages on the host.** Separately from this, turning on
+  multi-size THP (16–64 KiB pages) on the host gave 3–23 % more throughput
+  (most sets 5–14 %), with or without fork servers, on the server it was
+  tested on.
+  It's a host setting, not something the executor does; see
+  [docker/README.md § Host tuning](../docker/README.md#host-tuning-multi-size-thp).
 
 The executor picks the lightest kind that has every package the submission
 and the test scripts mention: torch when one of them contains `torch` or

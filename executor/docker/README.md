@@ -31,7 +31,8 @@ EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test .
 
 For production, copy the security settings, the [tmpfs mounts](#tmpfs-mounts),
 the [file cache volume](#file-cache-volume) and `init: true` (see
-[Other settings](#other-settings)) below into your own compose file.
+[Other settings](#other-settings)) below into your own compose file. If you
+can tune the host's kernel, also turn on [multi-size THP](#host-tuning-multi-size-thp).
 
 ---
 
@@ -247,6 +248,106 @@ volumes:
   the cache's size and evicts files on its own.
 - To empty the cache: `docker compose down` then `docker volume rm <project>_executor-files`
   (the name is listed by `docker volume ls`).
+
+---
+
+## Host tuning: multi-size THP
+
+If you can change the host kernel's settings, turn on **multi-size
+transparent huge pages** (mTHP) for anonymous memory, and for shmem/tmpfs.
+On the server it was tested on, it raised throughput in 13 of the 14
+benchmark sets, by 3–23 % (most by 5–14 %), and cut the time to import heavy
+packages by 9–23 % (see the table below). It's a host setting: nothing in the image or the
+compose file changes, and the executor works the same without it. This is
+separate from the fork servers' own [huge pages](../docs/FORK_SERVER.md#huge-pages),
+which are 2 MiB pages and don't need any host change.
+
+The settings tested, as kernel boot parameters. Only the parts marked as
+changed differ between the two:
+
+| Setting | Off (baseline) | On |
+|---|---|---|
+| `transparent_hugepage` | `madvise` | `madvise` |
+| `thp_anon` | `16K-64K:never;128K-1M:never;2M:inherit` | `16K-64K:always;128K-1M:never;2M:inherit` (changed) |
+| `transparent_hugepage_shmem` | `advise` | `advise` |
+| `thp_shmem` | `16K-64K:never;128K-1M:never;2M:inherit` | `16K-64K:within_size;128K-1M:never;2M:inherit` (changed) |
+| `transparent_hugepage_tmpfs` | `never` | `within_size` (changed) |
+| defrag (`/sys/kernel/mm/transparent_hugepage/defrag`) | `defer+madvise` | `defer+madvise` |
+
+As a single command line (the `;` is escaped for GRUB):
+
+```text
+transparent_hugepage=madvise thp_anon=16K-64K:always\;128K-1M:never\;2M:inherit transparent_hugepage_shmem=advise thp_shmem=16K-64K:within_size\;128K-1M:never\;2M:inherit transparent_hugepage_tmpfs=within_size
+```
+
+Notes:
+
+- **What changes.** Small (16–64 KiB) huge pages for anonymous memory are
+  `always` on. Larger sizes up to 1 MiB stay off, and 2 MiB keeps following the
+  top-level `transparent_hugepage` setting (`madvise`, which the fork servers
+  use). shmem and tmpfs (which includes the box root and `/tmp` [tmpfs
+  mounts](#tmpfs-mounts)) use the same small sizes when a file is big enough
+  to fill them (`within_size`).
+- **Where the gain comes from** hasn't been isolated. Most of it is probably
+  anonymous memory (fork, allocation or TLB misses: unknown), since most of
+  the benchmark's cases write far less than 4 KiB to tmpfs. The 5 MiB write
+  scenario may also gain from tmpfs; that's untested. The settings were
+  tested together only, so apply them together.
+- **CPU.** It was tested on AMD Zen 3. Zen CPUs coalesce adjacent page table
+  entries in the TLB, which is probably a large part of the gain. As far as
+  we know, Intel x86 CPUs don't, so expect less there. Benchmark on your
+  own hardware if it matters.
+- **How to apply them** (boot parameters, or the matching files under
+  `/sys/kernel/mm/transparent_hugepage/` at runtime) and which kernel
+  supports which settings is up to the deployment. The values above are what
+  needs to change.
+
+**Measured** with the [benchmark](../README.md#benchmarking)
+(`go run ./bench -url ... -note ...`; the runs are
+`bench/results/mthp-off.json` and `bench/results/mthp-on.json`). The server
+was a 6-vCPU, 24 GB KVM VPS (AMD EPYC 7763, Zen 3, probably without boost),
+on Ubuntu 26.04 with Linux 7.0. It ran the stock `docker-compose.yml` with
+`CONCURRENT_EXEC_LIMIT=6`, and the benchmark ran from another machine over
+the internet (~40 ms round trip, included in the response times). There
+was one run of each setting, off then on, ~10 minutes apart. The
+server's run-to-run noise wasn't measured, but it's believed to be lower
+than the ±4 % of the machine behind the rest of the docs. These numbers are
+only for comparing off with on: they aren't comparable with the docs'
+other numbers, which come from a different machine.
+
+| Scenario | Level | off → on |
+|---|---|---|
+| simple stdio, requests/s | `medium` | 94.7 → 116 (+23 %) |
+| | `high` | 27.3 → 28.7 (+5 %) |
+| | `extra_high` | 19.0 → 21.2 (+12 %) |
+| complex stdio, requests/s | `medium` | 13.9 → 15.3 (+10 %) |
+| | `high` | 11.6 → 13.1 (+13 %) |
+| | `extra_high` | 0.27 → 0.30 (+10 %) |
+| simple unit, requests/s | `low` | 53.4 → 56.3 (+5 %) |
+| | `medium` | 8.0 → 7.6 (−5 %) |
+| | `high` | 7.5 → 8.2 (+9 %) |
+| | `extra_high` | 2.08 → 2.37 (+14 %) |
+| complex unit, requests/s | `low` | 19.7 → 20.2 (+3 %) |
+| | `medium` | 8.3 → 8.8 (+5 %) |
+| | `high` | 7.8 → 8.3 (+6 %) |
+| | `extra_high` | 0.23 → 0.25 (+10 %) |
+| 1 trivial unit test, response time | `extra_high` | 0.29 → 0.26 s |
+| 1 case importing pandas / sklearn / torch, response time | `extra_high` | 0.47 / 1.61 / 2.01 → 0.39 / 1.38 / 1.73 s (−14 to −17 %) |
+| 64 cases importing pandas, response time | `medium` | 0.32 → 0.28 s |
+| 64 cases importing torch, response time | `medium` | 0.43 → 0.34 s (−21 %) |
+| 64 cases writing 5 MiB, response time | `high` | 0.40 → 0.30 s (−25 %) |
+
+- **Throughput went up in all sets but one**, at every isolation level, with
+  or without fork servers (`extra_high` doesn't use them). CPU time per case
+  went down in nearly all of them. The exception, simple unit `medium`
+  (−5 %), is a single run and most likely noise.
+- **Code that touches a lot of memory gains most**: importing heavy packages
+  (9–23 % less time for one case importing it), large `medium` batches from the bigger fork servers,
+  and writing files.
+- The other response time scenarios changed by a few milliseconds either
+  way: trivial requests, numpy and input files, and the 64-case sklearn
+  batch (0.28 → 0.30 s, within the ±10 % noise of these batches). That's
+  small next to the network round trip.
 
 ---
 

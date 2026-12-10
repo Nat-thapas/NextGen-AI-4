@@ -547,7 +547,10 @@ with `go run ./bench -compose -config off:EXECUTOR_FORK_SERVER=off
 the `off` run is for the comparison in docs/FORK_SERVER.md).
 `go run ./bench -report bench/results/docs.json -markdown` prints it as
 Markdown tables. When you refresh the docs' numbers, replace it with the new
-run. Changing a scenario makes old results incomparable with new ones, so
+run. `bench/results/mthp-off.json` and `mthp-on.json` are the runs behind
+the multi-size THP comparison in
+[docker/README.md](docker/README.md#host-tuning-multi-size-thp), on a
+different (remote) server; they're only comparable with each other. Changing a scenario makes old results incomparable with new ones, so
 refresh the docs then too.
 
 ---
@@ -564,6 +567,10 @@ refresh the docs then too.
   Restart the executor after upgrading Python packages. In a container, run an
   init as PID 1 (`init: true`, as in `docker-compose.yml`): it reaps the jobs
   of a fork server that dies.
+- **Host tuning.** If you can change the host kernel's settings, turn on
+  multi-size transparent huge pages: 3–23 % more throughput (most sets
+  5–14 %) on the AMD Zen 3 server it was tested on, probably less on Intel. See
+  [docker/README.md § Host tuning](docker/README.md#host-tuning-multi-size-thp).
 - **Access control.** Without [authentication](#authentication), anyone who
   can reach the socket or port can run code in the sandbox. Then use the Unix
   socket or a private network, and control access to the socket's directory,
