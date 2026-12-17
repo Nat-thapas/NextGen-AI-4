@@ -243,7 +243,8 @@ fields get the default for that context.
   together**: its threads, subprocesses and whatever they start.
 - `memory` limits actual memory use (not address space), including files the
   program writes to the sandbox when the box root is a tmpfs, as in the
-  Docker image. Swap is off. A program over its limit is killed by the OOM
+  Docker image, and the page cache of files it is the first to read (e.g. a
+  large input file nothing else has read yet). Swap is off. A program over its limit is killed by the OOM
   killer and gets `MLE`. Memory the program inherits from a
   [fork server](#fork-servers) or the `medium` batch runner and doesn't modify
   doesn't count.

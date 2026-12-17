@@ -26,7 +26,8 @@ and `GET /languages` lists the available languages and versions.
 Sandboxes are limited and measured with **control groups** (cgroup v2): a
 program's memory, processes and CPUs are limited for all of its processes
 together, and its `time` and `memory` count all of them (see
-[Control groups](#control-groups)).
+[Control groups](#control-groups)). **This is an experimental branch that
+won't be merged as is**; see [docs/CGROUPS.md](docs/CGROUPS.md).
 
 Each test set picks an **isolation level**, which trades speed for isolation
 (see [Isolation levels](#isolation-levels)). Except in the strictest level,
@@ -108,7 +109,7 @@ The service is Linux-only, because isolate is Linux-only.
 |---|---|
 | Go **1.26+** | Required by Fiber v3.7 (`go.mod` says `go 1.26.0`). |
 | **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
-| **Control groups** | cgroup v2, Linux 5.19+ (6.1+ recommended). The executor must run as root, and isolate's cgroup root (`cg_root` in its config, `isolate --cg --print-cg-root`) must have the `cpu`, `memory` and `pids` controllers enabled for its children (`cgroup.subtree_control`). The Docker image sets this up itself (see [docker/README.md](docker/README.md#control-groups)). Otherwise the executor refuses to start, unless `ISOLATE_CGROUP=off` (development only). |
+| **Control groups** | cgroup v2, Linux 5.19+ (6.12+ recommended: the program cgroups are then reused, see [Control groups](#control-groups)). The executor must run as root, and isolate's cgroup root (`cg_root` in its config, `isolate --cg --print-cg-root`) must have the `cpu`, `memory` and `pids` controllers enabled for its children (`cgroup.subtree_control`). The Docker image sets this up itself (see [docker/README.md](docker/README.md#control-groups)). Otherwise the executor refuses to start, unless `ISOLATE_CGROUP=off` (development only). |
 | Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.13`). |
 | Extra Python packages | Optional; anything submissions should be able to import (the Docker image includes numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, torch and torchvision). Same visibility rules as the next row. |
 | `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). Other installed pytest plugins aren't used: unit tests run with plugin auto-loading off (see [docs/API.md § Unit sets](docs/API.md#unit-sets)). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
@@ -276,6 +277,13 @@ shared sandbox (`/box/cases/<i>`), holding its input files. In `high` and
 
 ## Control groups
 
+> **Experimental, not merged.** This branch (`executor-cgroups`) is an
+> experiment that was stopped: per-case cgroups made `medium` batches of
+> simple stdio code, one of the most common uses, 20–25 % slower, and
+> nothing on our side could avoid it. See
+> [docs/CGROUPS.md](docs/CGROUPS.md) for what was built, the measurements and
+> what to try if a feature ever needs control groups.
+
 With `ISOLATE_CGROUP=on` (the default, and the only mode supported in
 production), every sandbox is limited and measured with cgroup v2:
 
@@ -285,15 +293,17 @@ production), every sandbox is limited and measured with cgroup v2:
 | `processes` limit | All the program's processes and threads together (`pids.max`). | `RLIMIT_NPROC`, which counts every process of the sandbox user. |
 | `cpus` limit | How many CPUs' worth of time the program's processes get at once (`cpu.max`). | Not enforced. |
 | `time.cpu` limit and `time` | All the program's processes. | The main process (and the children it waited for). |
-| `memory` reported | The cgroup's peak: what the program allocated or modified itself. Pages inherited from a fork server or the batch runner don't count. | Peak RSS of the main process, including inherited pages. |
+| `memory` reported | The cgroup's peak: what the program allocated or modified itself, and the page cache of files it was the first to read. Pages inherited from a fork server or the batch runner don't count. | Peak RSS of the main process, including inherited pages. |
 
 How each level uses them:
 
 - **`extra_high`, and every level when no fork server is ready:** isolate
-  runs the program in the box's cgroup (`isolate --cg`), and the executor
-  writes the processes and CPUs limits to it.
-- **`high` and `low` with a fork server:** the executor creates a cgroup for
-  the program next to the box's, and the job forked by the fork server moves
+  runs the program in the box's cgroup (`isolate --cg`, which creates and
+  removes it for every run), and the executor writes the processes and CPUs
+  limits to it.
+- **`high` and `low` with a fork server:** the box doesn't use isolate's
+  cgroups (only the anchor runs under isolate). The program has a cgroup of
+  its own, `executor-<box id>`, and the job forked by the fork server moves
   into it before it runs anything (see
   [docs/FORK_SERVER.md](docs/FORK_SERVER.md#limits-and-measurements)).
 - **`medium` with a fork server:** the batch gets such a cgroup with the
@@ -303,6 +313,16 @@ How each level uses them:
   case's `memory` limit is only checked afterwards against its peak RSS, and
   its `processes` limit is `RLIMIT_NPROC` (so cases can't start processes or
   threads), as without control groups.
+
+The program cgroups are kept from one run to the next, because the kernel
+creates and removes cgroups one at a time: ~1–2 ms each with 16 runs at once.
+Each run's measurements start from zero (CPU time and OOM kills as
+differences, the memory peak reset through its file). Resetting the peak
+needs **Linux 6.12+**; on older kernels the executor logs a warning at
+startup and creates and removes the cgroups for every run, which is slower
+under load. A cgroup whose programs left more than 4 MiB of memory charged to
+it (page cache of files they were the first to read) is replaced, so that
+memory doesn't count against the next program's limit.
 
 The executor checks at startup that it runs as root and that isolate's cgroup
 root has the controllers it needs, and refuses to start otherwise. On a
@@ -441,6 +461,7 @@ Other things to keep in mind:
 │   ├── unit_test_module.py      # Builds pytest tests from unit-test scripts (runs inside the sandbox)
 │   └── unit_color_conftest.py   # Colours low-isolation failure reports
 ├── bench/                       # Standard benchmark (go run ./bench), see Benchmarking
+│   ├── cgroup_migration_sim.py  # What moving processes into cgroups costs under load (docs/CGROUPS.md)
 │   └── results/docs.json        # The run behind the numbers in the docs
 ├── tests/
 │   ├── integration_test.go      # Black-box tests against real isolate
@@ -451,7 +472,8 @@ Other things to keep in mind:
 │   └── cgroup_test.go           # Control group limits and measurements
 ├── docs/
 │   ├── API.md                   # Request/response reference
-│   └── FORK_SERVER.md           # How fork servers work, and their security
+│   ├── FORK_SERVER.md           # How fork servers work, and their security
+│   └── CGROUPS.md               # The control groups experiment: what was built, measured, why it stopped
 ├── docker/
 │   ├── README.md                # Container security settings explained
 │   ├── requirements.txt         # Python packages installed in the image

@@ -155,8 +155,9 @@ the executor:
    controllers for the children of the root and of `/isolate`, isolate's
    cgroup root (`cg_root` in `/etc/isolate`, which the Dockerfile sets).
 
-isolate's boxes then get `/isolate/box-<id>`, and programs run by the fork
-servers `/isolate/executor-<id>`. To run without control groups (development
+isolate's boxes then get `/isolate/box-<id>` (only for programs isolate runs
+itself), and programs run by the fork servers `/isolate/executor-<id>`, kept
+from one run to the next. To run without control groups (development
 only), set `EXECUTOR_CGROUP=off` (`ISOLATE_CGROUP=off` in the container): the
 entrypoint then changes nothing.
 

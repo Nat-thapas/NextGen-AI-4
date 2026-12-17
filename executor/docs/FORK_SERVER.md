@@ -326,14 +326,21 @@ What differs from a new interpreter:
 
 ## Limits and measurements
 
-isolate's own limits apply only to the anchor, which is all the box's cgroup
-holds. With control groups on (`ISOLATE_CGROUP=on`, the default, see the
-README's [Control groups](../README.md#control-groups)), the executor creates
-a cgroup for the program next to the box's (`<isolate's cg_root>/executor-<box id>`),
-writes the program's limits to it, and passes its path in the job. The worker
-opens its `cgroup.procs` and `cpu.stat`, and the job writes itself into
-`cgroup.procs` before anything else, while it's still root: from then on,
-everything it and its children do counts in the cgroup.
+isolate's own limits apply only to the anchor, and the box doesn't use
+isolate's control groups. With control groups on (`ISOLATE_CGROUP=on`, the
+default, see the README's [Control groups](../README.md#control-groups)), the
+program has a cgroup of its own, `<isolate's cg_root>/executor-<box id>`,
+with the program's limits, and the program runs in its leaf, `program`. The
+executor passes the leaf's path in the job. The worker opens its
+`cgroup.procs` and `cpu.stat`, and the job writes itself into `cgroup.procs`
+before anything else, while it's still root: from then on, everything it and
+its children do counts in the cgroup.
+
+The cgroups are kept for the box's next program (Linux 6.12+; see the
+README), so their counters carry on from earlier runs: the worker reads the
+leaf's CPU time before the job starts and counts from there, and the
+executor does the same for the CPU time, peak memory (resetting it) and OOM
+kills it reports.
 
 | Limit | How |
 |---|---|
@@ -345,14 +352,15 @@ everything it and its children do counts in the cgroup.
 | Open files, output size | `RLIMIT_NOFILE` (1024 if none), `RLIMIT_FSIZE`. |
 | Other | `RLIMIT_STACK` unlimited, `RLIMIT_CORE` and `RLIMIT_MEMLOCK` 0, like isolate. |
 
-A `medium` batch runner gets a cgroup for each case too, inside its own (it
-runs in a `runner` leaf of the batch's cgroup, which holds the set's limits).
+A `medium` batch runner gets a cgroup for each case too, `case-<i>`, next to
+its `program` leaf, inside the cgroup that holds the set's limits.
 The worker opens each case cgroup's `cgroup.procs`, `cpu.stat` and
 `cgroup.kill`, and the job passes them to the program as file descriptors 3,
 4, 5, … (with their count in `NEXTGEN_AI_CASE_CGROUPS`). The runner moves each
 case into its cgroup before the case runs anything, watches its CPU time in
 its `cpu.stat`, and kills it with everything it started through its
-`cgroup.kill`. The set-level CPU limit applies to the `runner` leaf only.
+`cgroup.kill`. It reads each case's CPU time before forking it, and counts
+from there. The set-level CPU limit applies to the `program` leaf only.
 
 Measurements: the executor reads the program's cgroup (and each case's)
 after the job exits, before it removes the cgroup.

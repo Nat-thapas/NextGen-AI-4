@@ -1,7 +1,7 @@
 """Measures what moving processes into their own cgroups costs under load.
 
-Experiment for the cgroup2 favordynmods mount option (not part of the
-executor; remove before merging). It runs 16 concurrent "batches", each forking
+Part of the control groups experiment (see docs/CGROUPS.md), not of the
+executor. It runs 16 concurrent "batches", each forking
 64 short children, with the children staying in their parent's cgroup or each
 moving into its own (the medium batch runner's per-case cgroups), with
 different controllers enabled. Compare the runs with and without favordynmods:
