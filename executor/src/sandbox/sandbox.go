@@ -161,6 +161,12 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	logger.Logger.Debug("sandbox: initialization completed, setting up sandbox", "boxId", boxId)
 
 	defer func() {
+		// isolate's metadata file, whether or not the run got far enough to
+		// read it (a cancelled run doesn't).
+		if err := os.Remove(metadataPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Logger.Warn("sandbox: failed to delete metadata", "boxId", boxId, "error", err, "metadataPath", metadataPath)
+		}
+
 		// Clean up even if ctx was cancelled; otherwise the box would be left dirty.
 		cleanupCmdCtx, cleanupCmdCancel := context.WithTimeout(context.WithoutCancel(ctx), Config.Timeout.Isolate.Cleanup)
 		defer cleanupCmdCancel()
@@ -405,14 +411,8 @@ func (b box) isolateCommand(ctx context.Context, args []string) *exec.Cmd {
 
 // teardown collects the results of a finished run: it reads the stdout file
 // (StdioMode "file") and copies the output files out of the box, while
-// running readMeta, then deletes isolate's metadata file.
+// running readMeta. Execute deletes isolate's metadata file afterwards.
 func (b box) teardown(options ExecOptions, readMeta func() error) ([]byte, error) {
-	defer func() {
-		if err := os.Remove(b.metadataPath); err != nil {
-			logger.Logger.Warn("sandbox: failed to delete metadata", "boxId", b.id, "error", err, "metadataPath", b.metadataPath)
-		}
-	}()
-
 	teardownEG := errgroup.Group{}
 
 	var stdout []byte
