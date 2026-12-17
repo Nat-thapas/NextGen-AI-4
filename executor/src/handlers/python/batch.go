@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 
 	"github.com/google/uuid"
 
@@ -75,11 +76,14 @@ func (e *execution) runBatch(
 	// selector file descriptor, so allow one more open file per case.
 	runnerCases := make([]batchCase, len(cases))
 	copy(runnerCases, cases)
+	caseLimits := make([]sandbox.ExecLimit, len(cases))
 	for i := range runnerCases {
 		runnerCases[i].Limit.OpenFiles++
+		runnerCases[i].AddressSpace = sandbox.AddressSpaceLimit(cases[i].Limit.Memory)
+		caseLimits[i] = toSandboxLimit(cases[i].Limit)
 	}
 
-	config := batchConfig{Mode: mode, Submission: "submission.py", Cases: runnerCases}
+	config := batchConfig{Mode: mode, Submission: "submission.py", Cases: runnerCases, MaxProcesses: setLimit.Processes}
 	env := e.env
 	if mode == "unit" {
 		config.PytestArgs = pytestOptions
@@ -107,6 +111,8 @@ func (e *execution) runBatch(
 		InputFilePaths:    runnerPaths,
 		OutputFilePaths:   outputFiles,
 		Limit:             toSandboxLimit(setLimit),
+		CaseLimits:        caseLimits,
+		MainCPUOnly:       true,
 	}
 	inputs.apply(&options)
 
@@ -138,6 +144,18 @@ func (e *execution) runBatch(
 			}
 			outcomes[i] = caseOutcome{Output: output, Status: unfinishedStatus}
 			continue
+		}
+		if res.Cases != nil {
+			// The case's own cgroup: all its processes, without the pages it
+			// shares with the runner.
+			meta.Time.CPU = res.Cases[i].CPU
+			meta.Memory = res.Cases[i].Memory
+			meta.OOMKilled = res.Cases[i].OOMKilled
+		}
+		if res.Metadata.OOMKilled && meta.ExitSignal == int(syscall.SIGKILL) && !meta.Killed {
+			// A case killed by the OOM killer for the whole batch's memory
+			// limit (the set's).
+			meta.OOMKilled = true
 		}
 		outcomes[i] = caseOutcome{Output: output, Meta: meta, Status: classify(meta, output, c.Limit)}
 		if c.Marker != "" {

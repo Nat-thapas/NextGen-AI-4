@@ -9,16 +9,19 @@ import (
 
 // Case limits in medium isolation.
 //
-// isolate applies a medium batch's set limit to the whole sandbox, as hard
-// rlimits. The batch runner then applies each case's memory, output size,
-// open files and processes limits to the case's process with setrlimit, which
-// can't raise a hard limit. So in medium isolation:
+// A medium batch's set limit applies to the whole sandbox: the batch runner
+// and its cases. Each case's memory, processes and CPUs limits apply to the
+// case's cgroup, a child of the batch's (with control groups and a fork
+// server, see sandbox/cgroup.go; otherwise rlimits), and its output size and
+// open files limits to its process, as rlimits, which can't raise the
+// runner's hard limits. Either way a case can't get more than the set. So in
+// medium isolation:
 //
 //   - a case limit the request leaves out defaults to the case default,
 //     capped at what the set limit allows;
 //   - an explicit case limit above that is rejected;
 //   - the set's processes limit must also cover the runner plus every case of
-//     a batch, because RLIMIT_NPROC counts all processes of the sandbox user.
+//     a batch.
 //
 // Other levels use only one of the two limits (high: the case's; low: the
 // set's), so case limits just get their defaults.
@@ -69,6 +72,26 @@ func (d *ExecData) finishLimits() zog.ZogIssueList {
 // finishSetLimits does finishLimits for one set. setPath is the set's issue
 // path, e.g. {"stdio_sets", "[0]"}.
 func finishSetLimits(kind string, setPath []string, medium bool, setLimit ExecLimit, cases []*ExecLimit, df ExecLimit) zog.ZogIssueList {
+	issues := finishRlimits(kind, setPath, medium, setLimit, cases, df)
+	for j, c := range cases {
+		switch {
+		case c.CPUs == 0 && medium:
+			c.CPUs = min(df.CPUs, setLimit.CPUs)
+		case c.CPUs == 0:
+			c.CPUs = df.CPUs
+		case medium && c.CPUs > setLimit.CPUs:
+			issues = append(issues, &zog.ZogIssue{
+				Code:    zconst.IssueCodeCustom,
+				Path:    append(append([]string{}, setPath...), "cases", fmt.Sprintf("[%d]", j), "limit", "cpus"),
+				Message: fmt.Sprintf("%s case CPUs limit must be at most %g in medium isolation (the set's CPUs limit)", kind, setLimit.CPUs),
+			})
+		}
+	}
+	return issues
+}
+
+// finishRlimits does finishSetLimits for rlimitFields.
+func finishRlimits(kind string, setPath []string, medium bool, setLimit ExecLimit, cases []*ExecLimit, df ExecLimit) zog.ZogIssueList {
 	var issues zog.ZogIssueList
 	issue := func(message string, path ...string) {
 		issues = append(issues, &zog.ZogIssue{

@@ -19,8 +19,13 @@ type ExecResultMetaTime struct {
 }
 
 type ExecResultMeta struct {
-	Time            ExecResultMetaTime
-	Memory          int
+	Time ExecResultMetaTime
+	// Memory is the peak memory, bytes: of the program's cgroup with control
+	// groups on (isolate's cg-mem), its peak RSS otherwise.
+	Memory int
+	// OOMKilled reports that the OOM killer killed a process of the program
+	// (control groups only).
+	OOMKilled       bool
 	ContextSwitches ExecResultMetaCSW
 	ExitCode        int
 	ExitSignal      int
@@ -40,6 +45,7 @@ func ParseMetadata(metadataPath string) (ExecResultMeta, error) {
 
 func parseMetadata(content string) ExecResultMeta {
 	metadata := ExecResultMeta{}
+	cgMemory := -1
 
 	for line := range strings.SplitSeq(content, "\n") {
 		key, value, ok := strings.Cut(line, ":")
@@ -71,6 +77,12 @@ func parseMetadata(content string) ExecResultMeta {
 			if val, err := strconv.Atoi(value); err == nil {
 				metadata.Memory = val * 1024
 			}
+		case "cg-mem":
+			if val, err := strconv.Atoi(value); err == nil {
+				cgMemory = val * 1024
+			}
+		case "cg-oom-killed":
+			metadata.OOMKilled = true
 		case "message":
 			metadata.Message = value
 		case "status":
@@ -84,6 +96,9 @@ func parseMetadata(content string) ExecResultMeta {
 				metadata.Time.Wall = time.Duration(val * float64(time.Second))
 			}
 		}
+	}
+	if cgMemory >= 0 {
+		metadata.Memory = cgMemory
 	}
 
 	return metadata

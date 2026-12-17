@@ -19,6 +19,10 @@ services:
     # the executor doesn't reap processes it didn't start: a job left as a
     # zombie keeps isolate from finishing its run until isolate times out.
     init: true
+    # The container's own cgroup namespace (Docker's default with cgroup v2,
+    # explicit here): the entrypoint gives isolate's sandboxes control groups
+    # in it (see docker/README.md).
+    cgroup: private
     ports:
       - "127.0.0.1:6173:6173"
     environment:
@@ -34,6 +38,9 @@ services:
       # "on" or "off": back the fork servers' memory with transparent huge
       # pages, which makes forking cheaper (see docs/FORK_SERVER.md).
       PYTHON_FORK_SERVER_HUGE_PAGES: ${EXECUTOR_FORK_SERVER_HUGE_PAGES:-on}
+      # "on" or "off": limit and measure sandboxes with control groups. "off"
+      # is for development only (see the README's Configuration).
+      ISOLATE_CGROUP: ${EXECUTOR_CGROUP:-on}
       # API keys (see the README's "Authentication"). Empty: no authentication.
       # In production, prefer API_KEYS_FILE with a secret.
       API_KEYS: ${EXECUTOR_API_KEYS:-}

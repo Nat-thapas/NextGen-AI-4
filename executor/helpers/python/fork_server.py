@@ -23,8 +23,9 @@ Processes:
   points its pid namespace for children at the sandbox's, forks the **job**,
   and resets it. It then enforces the job's time limits and sends back
   isolate-style metadata.
-- The **job** joins the sandbox's other namespaces, chroots into it, switches
-  to the sandbox user, applies the job's limits and runs the program
+- The **job** moves itself into the job's cgroup (with control groups on),
+  joins the sandbox's other namespaces, chroots into it, switches to the
+  sandbox user, applies the job's limits and runs the program
   (``python -IBu <argv>`` without starting a new interpreter).
 
 Only the standard library is imported at module level: everything else is
@@ -38,6 +39,7 @@ import atexit
 import builtins
 import ctypes
 import errno
+import fcntl
 import gc
 import importlib
 import importlib.machinery
@@ -182,10 +184,21 @@ libc.syscall  # noqa: B018
 class Limit(typing.TypedDict):
     cpu: float  # seconds, < 0 = none
     wall: float  # seconds
-    memory: int  # bytes, < 0 = none (address space)
-    processes: int  # < 0 = none
+    memory: int  # bytes, < 0 = none (address space: with control groups, the cgroup limits memory)
+    processes: int  # < 0 = none (RLIMIT_NPROC: with control groups, the cgroup limits processes)
     open_files: int  # < 0 = isolate's default (1024)
     output_size: int  # bytes, < 0 = none
+
+
+class JobCgroup(typing.TypedDict):
+    """The job's cgroup, created by the executor (see src/sandbox/cgroup.go)."""
+
+    procs: str  # cgroup.procs the job moves itself into before it runs anything
+    cpu_stat: str  # cpu.stat of the same cgroup: the CPU time limit and the reported time
+    # Cgroup directories of a batch runner's cases. The program gets their
+    # CASE_CGROUP_FILES as file descriptors 3, 4, 5, ... (in this order, case
+    # after case), and their number in CASE_CGROUPS_ENV.
+    cases: list[str]
 
 
 class Job(typing.TypedDict):
@@ -198,6 +211,51 @@ class Job(typing.TypedDict):
     uid: int
     gid: int
     limit: Limit
+    cgroup: typing.NotRequired[JobCgroup]  # with control groups on
+
+
+# The files of each case cgroup the program gets (see JobCgroup), and how
+# they're opened. Mirrored in batch_runner.py.
+CASE_CGROUP_FILES = (
+    ("cgroup.procs", os.O_WRONLY),
+    ("cpu.stat", os.O_RDONLY),
+    ("cgroup.kill", os.O_WRONLY),
+)
+CASE_CGROUPS_ENV = "NEXTGEN_AI_CASE_CGROUPS"
+
+
+class CgroupFds(typing.NamedTuple):
+    """The job's cgroup files, opened by the worker (as root)."""
+
+    procs: int
+    cpu_stat: int
+    cpu_base: float  # the cgroup's CPU time before the job (cgroups are reused)
+    cases: list[int]  # CASE_CGROUP_FILES of each case, case after case
+
+
+def open_cgroup(cgroup: JobCgroup) -> CgroupFds:
+    opened: list[int] = []
+    try:
+        opened.append(os.open(cgroup["procs"], os.O_WRONLY | os.O_CLOEXEC))
+        opened.append(os.open(cgroup["cpu_stat"], os.O_RDONLY | os.O_CLOEXEC))
+        for directory in cgroup["cases"]:
+            for name, flags in CASE_CGROUP_FILES:
+                opened.append(os.open(os.path.join(directory, name), flags | os.O_CLOEXEC))
+        cpu_base = cgroup_cpu_time(opened[1])
+    except BaseException:
+        for fd in opened:
+            os.close(fd)
+        raise
+    return CgroupFds(opened[0], opened[1], cpu_base, opened[2:])
+
+
+def cgroup_cpu_time(fd: int) -> float:
+    """CPU time of all the processes of a cgroup, from its cpu.stat, in seconds."""
+    for line in os.pread(fd, 4096, 0).splitlines():
+        key, _, value = line.partition(b" ")
+        if key == b"usage_usec":
+            return int(value) / 1e6
+    raise ValueError("cpu.stat has no usage_usec")
 
 
 def log(message: str) -> None:
@@ -552,6 +610,9 @@ def serve(conn: socket.socket, listener: socket.socket, own_pid_ns: int) -> dict
         if same_object(fds[FD["root"]], "/"):
             raise ValueError("the job's root directory is the fork server's own")
 
+        cgroup = open_cgroup(job["cgroup"]) if job.get("cgroup") else None
+        if cgroup is not None:
+            fds.extend((cgroup.procs, cgroup.cpu_stat, *cgroup.cases))  # closed below
         status_r, status_w = os.pipe2(os.O_CLOEXEC)
         fds.extend((status_r, status_w))  # closed below on errors before the fork
         # Children of this process are created in the sandbox's pid namespace
@@ -565,15 +626,27 @@ def serve(conn: socket.socket, listener: socket.socket, own_pid_ns: int) -> dict
         if pid == 0:
             # Never reset the pid namespace here: the job's own children must
             # be created in the sandbox's.
-            run_job(job, fds, status_w)
+            run_job(job, fds, status_w, cgroup)
         os.setns(own_pid_ns, os.CLONE_NEWPID)
         fds.remove(status_r)  # kept: the job's setup report
+        if cgroup is not None:
+            fds.remove(cgroup.cpu_stat)  # kept: the job's CPU time
     finally:
         for fd in fds:
             os.close(fd)
 
-    with os.fdopen(status_r, "rb") as status_pipe:
-        return {"started": True, "metadata": supervise(pid, job["limit"], status_pipe, conn)}
+    cpu_stat = cgroup.cpu_stat if cgroup is not None else -1
+    try:
+        with os.fdopen(status_r, "rb") as status_pipe:
+            return {
+                "started": True,
+                "metadata": supervise(
+                    pid, job["limit"], status_pipe, conn, cpu_stat, cgroup.cpu_base if cgroup is not None else 0.0
+                ),
+            }
+    finally:
+        if cpu_stat >= 0:
+            os.close(cpu_stat)
 
 
 def proc_cpu_time(pid: int) -> float:
@@ -584,8 +657,15 @@ def proc_cpu_time(pid: int) -> float:
     return (int(fields[11]) + int(fields[12])) / CLOCK_TICKS
 
 
-def supervise(pid: int, limit: Limit, status_pipe: typing.BinaryIO, conn: socket.socket) -> str:
-    """Wait for the job, enforcing its time limits. Returns isolate-style metadata."""
+def supervise(
+    pid: int, limit: Limit, status_pipe: typing.BinaryIO, conn: socket.socket, cpu_stat: int, cpu_base: float
+) -> str:
+    """Wait for the job, enforcing its time limits. Returns isolate-style metadata.
+
+    The CPU time is the job's cgroup's (all its processes, minus cpu_base,
+    its CPU time before the job) if cpu_stat is a cpu.stat file descriptor,
+    the job process's own if it's -1.
+    """
     start = time.monotonic()
     pidfd = os.pidfd_open(pid)
     poller = select.poll()
@@ -603,7 +683,7 @@ def supervise(pid: int, limit: Limit, status_pipe: typing.BinaryIO, conn: socket
                 break
             interval = min(interval * 2, MAX_POLL_INTERVAL)
             try:
-                cpu = proc_cpu_time(pid)
+                cpu = cgroup_cpu_time(cpu_stat) - cpu_base if cpu_stat >= 0 else proc_cpu_time(pid)
             except (OSError, ValueError, IndexError):
                 cpu = 0.0  # couldn't read it; the wall-time check still applies
             if limit["cpu"] >= 0 and cpu > limit["cpu"]:
@@ -620,6 +700,11 @@ def supervise(pid: int, limit: Limit, status_pipe: typing.BinaryIO, conn: socket
     setup = status_pipe.read()
 
     cpu = usage.ru_utime + usage.ru_stime
+    if cpu_stat >= 0:
+        try:
+            cpu = cgroup_cpu_time(cpu_stat) - cpu_base
+        except (OSError, ValueError):
+            pass  # the executor reads the cgroup's own measurements anyway
     lines = [
         f"time:{cpu:.3f}",
         f"time-wall:{wall:.3f}",
@@ -713,8 +798,34 @@ def redirect_stdio(job: Job, fds: list[int]) -> None:
         os.dup2(fds[FD["stderr"]], 2)
 
 
-def run_job(job: Job, fds: list[int], status_w: int) -> typing.NoReturn:
+def keep_fds(keep: list[int]) -> None:
+    """Close every file descriptor but stdin, stdout, stderr and keep, which
+    are moved to 3, 4, 5, ... in their order."""
+    kept = set(keep)
+    for fd in [int(fd) for fd in os.listdir("/proc/self/fd")]:
+        if fd > 2 and fd not in kept:
+            try:
+                os.close(fd)
+            except OSError:
+                pass  # listdir's own, already closed
+    if not keep:
+        return
+    # Out of the way of the targets first, then into place.
+    above = max(max(keep), 2 + len(keep)) + 1
+    moved = [fcntl.fcntl(fd, fcntl.F_DUPFD, above) for fd in keep]
+    for fd in keep:
+        os.close(fd)
+    for i, fd in enumerate(moved):
+        os.dup2(fd, 3 + i)
+        os.close(fd)
+
+
+def run_job(job: Job, fds: list[int], status_w: int, cgroup: CgroupFds | None) -> typing.NoReturn:
     try:
+        if cgroup is not None:
+            # First: from here on, the job's CPU time, memory and processes
+            # count in its cgroup and are limited by it.
+            os.write(cgroup.procs, b"0")
         for name in ("ipc", "uts", "net", "mnt"):  # pid: already in it (forked into it)
             os.setns(fds[FD[name]], 0)
         os.fchdir(fds[FD["root"]])
@@ -729,6 +840,8 @@ def run_job(job: Job, fds: list[int], status_w: int) -> typing.NoReturn:
         env.setdefault("LIBC_FATAL_STDERR_", "1")  # isolate sets it
         if "LC_CTYPE" in os.environ:  # Python's locale coercion, as in a new interpreter
             env.setdefault("LC_CTYPE", os.environ["LC_CTYPE"])
+        if cgroup is not None and cgroup.cases:
+            env[CASE_CGROUPS_ENV] = str(len(cgroup.cases) // len(CASE_CGROUP_FILES))
         os.environ.clear()
         os.environ.update(env)
 
@@ -741,10 +854,11 @@ def run_job(job: Job, fds: list[int], status_w: int) -> typing.NoReturn:
 
         os.write(status_w, b"ok")
         # Close everything else: the job's sandbox fds, the status pipe, the
-        # worker's sockets. Only stdin, stdout and stderr remain. (/proc is
-        # the sandbox's, which shows this process: it's in the sandbox's pid
-        # namespace.)
-        os.closerange(3, max(int(fd) for fd in os.listdir("/proc/self/fd")) + 1)
+        # worker's sockets, its own cgroup.procs. Only stdin, stdout and
+        # stderr remain, and the cases' cgroup files, if any, as 3, 4, ...
+        # (/proc is the sandbox's, which shows this process: it's in the
+        # sandbox's pid namespace.)
+        keep_fds(cgroup.cases if cgroup is not None else [])
         apply_limits(job["limit"])
     except BaseException as exc:  # noqa: BLE001  # nothing of the user's has run yet
         try:

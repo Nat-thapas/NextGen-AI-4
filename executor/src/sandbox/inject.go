@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,9 +57,29 @@ type InjectJob struct {
 	// Stdout is a file relative to Cwd for the program's stdout and stderr
 	// ("" = the anchor's stdout and stderr, i.e. isolate's output).
 	Stdout string
-	Limit  ExecLimit // Time.Wall is always set
-	UID    int       // the box's user and group
-	GID    int
+	// Limit is the program's limits. Time.Wall is always set. Memory is the
+	// address-space limit (see AddressSpaceLimit) and Processes the
+	// RLIMIT_NPROC limit, or -1: with control groups, its cgroup limits them.
+	Limit ExecLimit
+	UID   int // the box's user and group
+	GID   int
+	// Cgroup is the program's cgroup, with control groups on; nil otherwise.
+	Cgroup *InjectCgroup
+}
+
+// InjectCgroup is the cgroup an injected program runs in (see cgroup.go).
+type InjectCgroup struct {
+	// Procs is the cgroup.procs file the job moves itself into before it runs
+	// anything, and CPUStat the same cgroup's cpu.stat, which the CPU time
+	// limit and the reported time apply to.
+	Procs   string
+	CPUStat string
+	// Cases are the cgroup directories of a batch runner's cases. The program
+	// gets their cgroup.procs, cpu.stat and cgroup.kill files, opened by the
+	// injector, as file descriptors 3, 4 and 5 for the first case, 6, 7 and
+	// 8 for the second and so on, and NEXTGEN_AI_CASE_CGROUPS=<number of
+	// cases> in its environment.
+	Cases []string
 }
 
 // InjectResult is the outcome of an injected program.
@@ -96,9 +117,13 @@ func (b box) runInjected(ctx context.Context, stdinFile string, options ExecOpti
 	unixConn := conn.(*net.UnixConn)
 	defer unixConn.Close()
 
+	anchorMemoryArg := "-m" + strconv.Itoa(anchorMemory/1024)
+	if b.cg {
+		anchorMemoryArg = "--cg-mem=" + strconv.Itoa(anchorMemory/1024)
+	}
 	isolateArgs := append(slices.Clone(b.args),
 		"-w", strconv.FormatFloat((b.wall+anchorWallMargin).Seconds(), 'f', 3, 64),
-		"-m", strconv.Itoa(anchorMemory/1024),
+		anchorMemoryArg,
 		"-p1",
 		"-n", strconv.Itoa(anchorOpenFiles),
 		"-f", "1024",
@@ -146,13 +171,47 @@ func (b box) runInjected(ctx context.Context, stdinFile string, options ExecOpti
 		GID:   gid,
 	}
 	job.Limit.Time.Wall = b.wall
+	job.Limit.Memory = AddressSpaceLimit(options.Limit.Memory)
 	if options.StdioMode == "file" {
 		job.Stdout = Config.Path.Stdout
+	}
+
+	var cgroup *programCgroup
+	if Config.Cgroup {
+		cgroup, err = acquireProgramCgroup(b.id, options.Limit, options.CaseLimits)
+		if err != nil {
+			for _, fd := range fds {
+				syscall.Close(fd)
+			}
+			waitIsolate()
+			return ExecResult{}, false, fmt.Errorf("failed to create the program's cgroup: %w", err)
+		}
+		// Once the box has been cleaned up: the files the program wrote to it
+		// are charged to its cgroup until then.
+		*b.afterCleanup = append(*b.afterCleanup, func() { cgroup.release(b.id) })
+		job.Limit.Processes = -1
+		if job.Limit.OpenFiles >= 0 {
+			// The cases' cgroup files aren't the program's to count.
+			job.Limit.OpenFiles += 3 * cgroup.used
+		}
+		job.Cgroup = &InjectCgroup{
+			Procs:   filepath.Join(cgroup.leaf.dir, "cgroup.procs"),
+			CPUStat: filepath.Join(cgroup.leaf.dir, "cpu.stat"),
+			Cases:   cgroup.caseDirs(),
+		}
 	}
 
 	result, injectErr := options.Injector.Inject(ctx, job, fds)
 	for _, fd := range fds {
 		syscall.Close(fd)
+	}
+	// Read before the run ends: ending it kills what the program left behind,
+	// which doesn't change the measurements, but don't count on it.
+	var programStats CgroupStats
+	var caseStats []CgroupStats
+	var statsErr error
+	if cgroup != nil && result.Started {
+		programStats, caseStats, statsErr = cgroup.stats()
 	}
 	waitIsolate()
 
@@ -165,6 +224,16 @@ func (b box) runInjected(ctx context.Context, stdinFile string, options ExecOpti
 	if injectErr != nil {
 		logger.Logger.Error("sandbox: injected program failed", "boxId", b.id, "error", injectErr, "isolateOutput", isolateOutput.String())
 		return ExecResult{}, true, fmt.Errorf("injected program failed: %w", injectErr)
+	}
+
+	if statsErr != nil {
+		logger.Logger.Error("sandbox: failed to read the program's cgroup", "boxId", b.id, "error", statsErr)
+		return ExecResult{}, true, fmt.Errorf("failed to read the program's cgroup: %w", statsErr)
+	}
+	if cgroup != nil {
+		result.Metadata.Time.CPU = programStats.CPU
+		result.Metadata.Memory = programStats.Memory
+		result.Metadata.OOMKilled = programStats.OOMKilled
 	}
 
 	stdout, err := b.teardown(options, func() error { return nil })
@@ -180,6 +249,7 @@ func (b box) runInjected(ctx context.Context, stdinFile string, options ExecOpti
 		Output:        stdout,
 		IsolateOutput: []byte(isolateOutput.String()),
 		Metadata:      result.Metadata,
+		Cases:         caseStats,
 	}, true, nil
 }
 

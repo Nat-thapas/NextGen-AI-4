@@ -227,31 +227,38 @@ fields get the default for that context.
     "cpu": 5,           // CPU-time limit (user + system), seconds (float, > 0)
     "wall": 0           // wall-clock limit, seconds (float, >= 0; 0 = auto)
   },
-  "memory": 2147483648, // address-space limit, bytes (> 0)
+  "memory": 536870912,  // memory limit of all processes together, bytes (> 0)
   "processes": 1,       // max processes/threads (> 0)
+  "cpus": 1,            // CPUs' worth of time the processes get at once (float, > 0)
   "open_files": 16,     // max open file descriptors (> 0)
   "output_size": 1048576 // max size of any written file, incl. stdout, bytes (> 0)
 }
 ```
 
 - `time.wall` = `0` means **auto**: `max(4 × cpu, cpu + 4)` seconds.
-- `memory` limits **address space** (virtual memory), not actual memory use;
-  the reported `memory` is peak RSS (actual use). Libraries reserve far more
-  address space than they use: importing numpy reserves ~350 MiB and
-  torchvision ~1 GiB, while using ~30 MiB and ~350 MiB. Hence the high
-  defaults. Limits are meant to stop runaway programs, not to measure memory
-  precisely.
+- The limits are enforced with control groups (see the README's
+  [Control groups](../README.md#control-groups); a server with
+  `ISOLATE_CGROUP=off`, for development only, only approximates `memory`,
+  `processes` and `cpus`). They apply to **all the program's processes
+  together**: its threads, subprocesses and whatever they start.
+- `memory` limits actual memory use (not address space), including files the
+  program writes to the sandbox when the box root is a tmpfs, as in the
+  Docker image. Swap is off. A program over its limit is killed by the OOM
+  killer and gets `MLE`. Memory the program inherits from a
+  [fork server](#fork-servers) or the `medium` batch runner and doesn't modify
+  doesn't count.
 - `processes` counts threads too. Math libraries are already limited to one
-  thread (see the README's *Sandbox environment*). In `medium`, programs
-  effectively **cannot start threads or subprocesses**: the limit is enforced
-  per user (`RLIMIT_NPROC`), all cases of a batch share one sandbox user, and
-  the batch's processes already exceed the per-case maximum of 4. Use `high`
-  or `extra_high` for programs that need threads (e.g. `threading`, `multiprocessing`, torch
-  `DataLoader` workers).
+  thread (see the README's *Sandbox environment*), and the default of 1
+  allows no other thread or process. Raise it for programs that need threads
+  (e.g. `threading`, `multiprocessing`, torch `DataLoader` workers).
+- `cpus` is how many CPUs' worth of time the program's processes get at once:
+  with `1`, 3 busy processes share one CPU; `0.5` gives half of one. It
+  doesn't change `time.cpu`, which counts the CPU time of all of them.
 - Values above the maximum are rejected with `422`.
 - <a id="medium-case-limits"></a>In `medium`, the set's `limit` applies to the
-  whole sandbox, and each case's `memory`, `processes`, `open_files` and
-  `output_size` are applied inside it, so they can't exceed the set's:
+  whole sandbox (the batch runner and all its cases together), and each
+  case's `memory`, `processes`, `cpus`, `open_files` and `output_size` are
+  applied inside it, so they can't exceed the set's:
   - A case value above the set's value is rejected with `422`. For
     `open_files`, the case value must be at least 1 below the set's, because
     the batch runner keeps one file descriptor open in every case.
@@ -272,14 +279,14 @@ fields get the default for that context.
 
 **Defaults and maxima.** MiB = 1,048,576 bytes.
 
-| Context | | `time.cpu` | `time.wall` | `memory` | `processes` | `open_files` | `output_size` |
-|---|---|---|---|---|---|---|---|
-| Stdio **case** | default | 5 s | auto (20 s) | 2 GiB | 1 | 16 | 1 MiB |
-| | max | 15 s | 60 s | 8 GiB | 4 | 64 | 16 MiB |
-| Unit **case** | default | 5 s | auto (20 s) | 2 GiB | 1 | 32 | 1 MiB |
-| | max | 15 s | 60 s | 8 GiB | 4 | 64 | 16 MiB |
-| Stdio / unit **set (batch)** | default | 10 s | auto (40 s) | 2 GiB | 128 | 512 | 4 MiB |
-| | max | 15 s | 60 s | 8 GiB | 256 | 1024 | 16 MiB |
+| Context | | `time.cpu` | `time.wall` | `memory` | `processes` | `cpus` | `open_files` | `output_size` |
+|---|---|---|---|---|---|---|---|---|
+| Stdio **case** | default | 5 s | auto (20 s) | 512 MiB | 1 | 1 | 16 | 1 MiB |
+| | max | 15 s | 60 s | 8 GiB | 4 | 4 | 64 | 16 MiB |
+| Unit **case** | default | 5 s | auto (20 s) | 512 MiB | 1 | 1 | 32 | 1 MiB |
+| | max | 15 s | 60 s | 8 GiB | 4 | 4 | 64 | 16 MiB |
+| Stdio / unit **set (batch)** | default | 10 s | auto (40 s) | 4 GiB | 128 | 8 | 512 | 4 MiB |
+| | max | 15 s | 60 s | 16 GiB | 256 | 16 | 1024 | 16 MiB |
 
 These values are compiled in (`src/handlers/python/config.go`).
 
@@ -319,15 +326,10 @@ response:
   count towards the set-level `time.cpu` either. It does include the CPU time
   for tearing down the inherited memory when the program exits: ~1 ms, up to
   ~10 ms for code that mentions torch.
-- `memory` includes the fork server's memory that the program inherited, even
-  when it uses little itself: ~13 MiB for stdio code that mentions no
-  package, ~32–35 MiB with pytest and numpy, ~150–160 MiB for code that mentions
-  pandas, scipy, sklearn, cv2 or matplotlib, ~360–380 MiB for code that
-  mentions torch.
-- The `memory` limit is an address-space limit, and the inherited address
-  space counts towards it: up to ~0.1 GiB, ~0.6 GiB for the scientific packages,
-  ~1.2 GiB with torch, which leaves ~0.8 GiB of the default 2 GiB for the
-  program. Raise the limit for code that needs more.
+- `memory` (reported, and limited) doesn't include the fork server's memory
+  that the program inherited, only what it allocated or modified itself: a
+  trivial program reports ~1–4 MiB whatever it mentions, where a new
+  interpreter that imports torch reports ~150 MiB.
 - Import-time side effects and warnings of the pre-imported packages happen
   once, in the fork server, and don't appear in `output`.
 
@@ -348,8 +350,9 @@ and `high` measures like `extra_high`.
 >   - the import time counts towards the set-level `time.cpu` (once per batch;
 >     all eight packages take 5–7 s) instead of each case's `time.cpu`, so
 >     `time` is lower than in `high` for the same code;
->   - pages shared with the runner may not count towards a case's reported
->     `memory`, so it can also be lower than in `high`;
+>   - pages shared with the runner don't count towards a case's `memory`, so
+>     it can also be lower than in `high` (unless the runner itself came from
+>     a fork server that had already imported them);
 >   - import-time side effects and warnings happen once, in the runner, and
 >     don't appear in the cases' output.
 >
@@ -376,17 +379,24 @@ and `high` measures like `extra_high`.
 > - The set-level `time.cpu` only counts the batch runner itself (including
 >   its pre-imports), not the cases. The set-level **wall** limit is what
 >   bounds the whole batch, so it must exceed the runner's pre-imports plus
->   the slowest case's run time, with all cases competing for the CPU.
-> - `memory` limits apply **per process**, so a batch can use up to 64 × the
->   case's actual memory. Pre-imported packages are shared copy-on-write, but
->   code that isn't pre-imported is not: importing torch uses ~230 MiB and
->   torchvision ~350 MiB per case, so a full batch of torchvision cases
->   importing it themselves needs ~22 GiB of RAM. Size the server (and
->   `CONCURRENT_EXEC_LIMIT`) for the worst case across all concurrent sets, or
->   use `high` for memory-heavy code. When the server runs out of RAM and
->   swaps, cases get `TLE` from their wall limit even though their CPU time is
->   within limits: 8 sets × 10 torchvision cases (~28 GiB) on a 15 GiB machine
->   made 78 of 80 cases `TLE`.
+>   the slowest case's run time, with all cases competing for the CPU (and
+>   for the set's `cpus`). When no fork server is ready, the runner's own CPU
+>   time can't be told apart from its cases', so only the wall limit applies.
+> - The set's `memory`, `processes` and `cpus` limits apply to the **whole
+>   batch**: the runner and all of its cases. Pre-imported packages are shared
+>   copy-on-write, but code that isn't pre-imported is not: importing torch
+>   uses ~230 MiB and torchvision ~350 MiB per case, so 10 cases importing
+>   torchvision themselves need ~3.5 GiB, close to the default 4 GiB, and a
+>   full batch of 64 would need ~22 GiB. Raise the set's `memory` (up to
+>   16 GiB) or use `high` for memory-heavy code. The default `cpus` of 8 means
+>   the cases of a batch share 8 CPUs' worth of time.
+> - Each case's own limits apply to its own cgroup when the batch runner was
+>   forked from a [fork server](#fork-servers) (the normal case). When none is
+>   ready, the cases share the batch's cgroup: a case's `memory` is then only
+>   checked after it ran (peak RSS over the limit is `MLE`), its `time` and
+>   `memory` are its own process's, and it can't start threads or processes
+>   (its `processes` limit is enforced per user, and the batch's processes
+>   already exceed it).
 > - If the batch as a whole hits its set-level limit, the cases that hadn't
 >   finished get that status (`TLE`, `MLE` or `OLE`). Cases that already
 >   finished keep their own results.
@@ -420,8 +430,8 @@ are `[]` when there are no sets.
 | `status` | string | See [Statuses](#statuses). |
 | `exit_code` | int | Process exit code. |
 | `exit_signal` | int | Terminating signal number, or `0`. |
-| `time` | float | CPU time in seconds. |
-| `memory` | int | Peak RSS in bytes. |
+| `time` | float | CPU time in seconds, of all the program's processes. |
+| `memory` | int | Peak memory in bytes, of all the program's processes (see [Limits](#limits)). |
 
 ### Statuses
 
@@ -431,13 +441,14 @@ Statuses are checked in this order, and the first match wins:
 |---|---|---|
 | `IE` | Internal error | The sandbox failed (isolate error, the batch runner crashed, the pytest report couldn't be read and so on). Not the submission's fault. Check the logs. |
 | `TLE` | Time limit exceeded | The process was killed for timing out, or used more CPU or wall time than its limit. |
-| `MLE` | Memory limit exceeded | A non-zero exit whose output ends with an allocation failure (`MemoryError`, numpy's `_ArrayMemoryError`, torch's `can't allocate memory`, `std::bad_alloc`, …), **or** peak RSS > `memory`, **or** a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. |
+| `MLE` | Memory limit exceeded | The OOM killer killed a process of the program for its memory limit (or, in `medium`, the set's), **or** a non-zero exit whose output ends with an allocation failure (`MemoryError`, numpy's `_ArrayMemoryError`, torch's `can't allocate memory`, `std::bad_alloc`, …), **or** peak memory > `memory`. Without control groups (development only), also a non-zero exit with peak RSS > `min(80 % of limit, limit − 2 MiB)`. |
 | `OLE` | Output limit exceeded | A non-zero exit, and output length ≥ `output_size`. |
 | `RE` | Runtime error | Non-zero exit code or killed by a signal. For unit tests this includes **failed assertions**, and in `medium`, `high` and `extra_high`, a test whose process exited with code 0 before its script finished (e.g. the code called `os._exit(0)`); `exit_code` is then `0`. |
 | `OK` | Ran to completion | Exit code 0. For stdio this does **not** mean the output is correct. |
 
-Because the limits are enforced by the operating system, `TLE`, `MLE` and
-`OLE` are detected heuristically. Treat them as best-effort labels.
+`TLE` and an OOM kill's `MLE` are exact. `OLE`, and `MLE` from an allocation
+failure, are detected heuristically (the program fails when a write or an
+allocation fails). Treat those as best-effort labels.
 
 ### Per-level behaviour
 

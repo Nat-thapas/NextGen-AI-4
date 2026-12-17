@@ -26,12 +26,39 @@ type ExecLimitTime struct {
 	Wall time.Duration
 }
 
+// ExecLimit is a program's limits. Negative values (0 for CPUs) mean none.
+//
+// With control groups on (Config.Cgroup), Memory limits the memory of all the
+// program's processes together (and files it writes to a tmpfs box root),
+// Processes the number of its processes and threads together (pids.max), and
+// CPUs how many CPUs' worth of time it gets (cpu.max). Without, Memory is
+// only approximated (see AddressSpaceLimit), Processes is RLIMIT_NPROC (which
+// counts all processes of the sandbox user) and CPUs isn't enforced.
 type ExecLimit struct {
 	Time       ExecLimitTime
 	Memory     int
 	Processes  int
+	CPUs       float64
 	OpenFiles  int
 	OutputSize int
+}
+
+// addressSpaceMargin is how much address space AddressSpaceLimit allows on
+// top of the memory limit.
+const addressSpaceMargin = 2 << 30
+
+// AddressSpaceLimit returns the address-space limit (RLIMIT_AS, -1 = none)
+// that goes with a memory limit. With control groups there is none: the
+// cgroup limits memory itself. Without (development only), a program's
+// address space is limited to memory + 2 GiB, which stops runaway
+// allocations: libraries reserve far more address space than they use
+// (torchvision ~1 GiB). Exceeding memory itself is only detected afterwards,
+// from the peak RSS.
+func AddressSpaceLimit(memory int) int {
+	if Config.Cgroup || memory < 0 {
+		return -1
+	}
+	return memory + addressSpaceMargin
 }
 
 type ExecFilePath struct {
@@ -77,6 +104,17 @@ type ExecOptions struct {
 	// InjectOnly makes Execute fail instead of running command normally when
 	// the injector fails (for checking the injector itself).
 	InjectOnly bool
+	// CaseLimits, for a batch runner, are its cases' limits. When the program
+	// is injected with control groups on, each case gets a cgroup with its
+	// limits (see cgroup.go), the program gets the file descriptors to use
+	// them, and ExecResult.Cases has their measurements.
+	CaseLimits []ExecLimit
+	// MainCPUOnly applies the CPU time limit to the program's main process
+	// (a batch runner, without its cases). With control groups, isolate
+	// counts every process in the box, so a program isolate runs then has no
+	// CPU time limit (only its wall-clock limit), and no CPU time in its
+	// metadata.
+	MainCPUOnly bool
 }
 
 type ExecResult struct {
@@ -84,6 +122,9 @@ type ExecResult struct {
 	Output        []byte
 	IsolateOutput []byte
 	Metadata      ExecResultMeta
+	// Cases are the measurements of each of ExecOptions.CaseLimits' cgroups,
+	// or nil if the cases didn't get cgroups.
+	Cases []CgroupStats
 }
 
 // ErrNoBoxAvailable is returned by Execute when no sandbox box became free
@@ -96,6 +137,10 @@ var boxes chan int
 // Init prepares the box pool and the temp directory. It must be called once
 // before Execute. Note that it deletes and recreates Config.Path.Temp.
 func Init() error {
+	if err := initCgroup(); err != nil {
+		return err
+	}
+
 	boxes = make(chan int, Config.Concurrency.Limit)
 	for i := 0; i < Config.Concurrency.Limit; i++ {
 		boxes <- i
@@ -141,8 +186,32 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	}
 	defer func() { boxes <- id }()
 
+	inject := options.Injector != nil && options.StdioMode != "pipe"
+	res, err, again := executeInBox(ctx, id, command, options, inject)
+	if again {
+		// The fork server failed before anything ran, in a box set up for
+		// injection (without isolate's control groups): run the command in a
+		// box set up again for isolate.
+		res, err, _ = executeInBox(ctx, id, command, options, false)
+	}
+	return res, err
+}
+
+// executeInBox is Execute in box id, by injection if inject is set. again
+// is true if the command must be run again without injection.
+//
+// isolate's control groups (--cg) are used only to run the command with
+// isolate: an injected program has a cgroup of its own (see cgroup.go), and
+// isolate creating and removing the box's cgroup for every run would only
+// slow it down. A box must keep the same mode from --init to --cleanup.
+func executeInBox(ctx context.Context, id int, command []string, options ExecOptions, inject bool) (res ExecResult, err error, again bool) {
 	logger.Logger.Debug("sandbox: starting execution", "boxId", id)
 
+	cg := Config.Cgroup && !inject
+	var cgFlag []string
+	if cg {
+		cgFlag = []string{"--cg"}
+	}
 	boxId := strconv.Itoa(id)
 	boxRoot := filepath.Join(Config.Path.BoxesRoot, boxId, "box")
 	metadataPath := filepath.Join(Config.Path.Metadata, boxId)
@@ -150,22 +219,42 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	initCmdCtx, initCmdCancel := context.WithTimeout(ctx, Config.Timeout.Isolate.Init)
 	defer initCmdCancel()
 
-	initCmd := exec.CommandContext(initCmdCtx, Config.Path.Isolate, "--init", "-b", boxId)
-	initCmd.Stdin = nil
-	initCmd.WaitDelay = Config.Timeout.WaitDelay
-	if output, err := initCmd.CombinedOutput(); err != nil {
-		logger.Logger.Error("sandbox: failed to initialize sandbox", "boxId", boxId, "error", err, "output", output)
-		return ExecResult{}, fmt.Errorf("failed to initialize sandbox. error: %w. output: %s", err, output)
+	isolateBox := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(initCmdCtx, Config.Path.Isolate, append(slices.Clone(cgFlag), append(args, "-b", boxId)...)...)
+		cmd.Stdin = nil
+		cmd.WaitDelay = Config.Timeout.WaitDelay
+		return cmd.CombinedOutput()
+	}
+	if output, err := isolateBox("--init"); err != nil {
+		// A box left behind (e.g. by a crash) can only be cleaned up in the
+		// control group mode it was set up in, which may be the other one.
+		logger.Logger.Warn("sandbox: failed to initialize sandbox, cleaning it up and retrying", "boxId", boxId, "error", err, "output", output)
+		for _, args := range [][]string{{"--cleanup", "-b", boxId}, {"--cg", "--cleanup", "-b", boxId}} {
+			cmd := exec.CommandContext(initCmdCtx, Config.Path.Isolate, args...)
+			cmd.WaitDelay = Config.Timeout.WaitDelay
+			_ = cmd.Run()
+		}
+		if output, err := isolateBox("--init"); err != nil {
+			logger.Logger.Error("sandbox: failed to initialize sandbox", "boxId", boxId, "error", err, "output", output)
+			return ExecResult{}, fmt.Errorf("failed to initialize sandbox. error: %w. output: %s", err, output), false
+		}
 	}
 
 	logger.Logger.Debug("sandbox: initialization completed, setting up sandbox", "boxId", boxId)
 
+	// afterCleanup runs once the box has been cleaned up (see box.afterCleanup).
+	var afterCleanup []func()
+	defer func() {
+		for _, f := range afterCleanup {
+			f()
+		}
+	}()
 	defer func() {
 		// Clean up even if ctx was cancelled; otherwise the box would be left dirty.
 		cleanupCmdCtx, cleanupCmdCancel := context.WithTimeout(context.WithoutCancel(ctx), Config.Timeout.Isolate.Cleanup)
 		defer cleanupCmdCancel()
 
-		cleanupCmd := exec.CommandContext(cleanupCmdCtx, Config.Path.Isolate, "--cleanup", "-b", boxId)
+		cleanupCmd := exec.CommandContext(cleanupCmdCtx, Config.Path.Isolate, append(slices.Clone(cgFlag), "--cleanup", "-b", boxId)...)
 		cleanupCmd.Stdin = nil
 		cleanupCmd.WaitDelay = Config.Timeout.WaitDelay
 		if output, err := cleanupCmd.CombinedOutput(); err != nil {
@@ -176,6 +265,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 	}()
 
 	isolateArgs := make([]string, 0, 32)
+	isolateArgs = append(isolateArgs, cgFlag...)
 	isolateArgs = append(isolateArgs, "--run", "-b", boxId, "-M", metadataPath)
 
 	for _, dir := range options.Dirs {
@@ -183,11 +273,11 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		// Chmod as well, because MkdirAll's mode is reduced by the umask.
 		if err := os.MkdirAll(dirPath, 0777); err != nil {
 			logger.Logger.Error("sandbox: failed to create directory", "boxId", boxId, "error", err, "path", dirPath)
-			return ExecResult{}, fmt.Errorf("failed to create directory %s: %w", dirPath, err)
+			return ExecResult{}, fmt.Errorf("failed to create directory %s: %w", dirPath, err), false
 		}
 		if err := os.Chmod(dirPath, 0777); err != nil {
 			logger.Logger.Error("sandbox: failed to chmod directory", "boxId", boxId, "error", err, "path", dirPath)
-			return ExecResult{}, fmt.Errorf("failed to chmod directory %s: %w", dirPath, err)
+			return ExecResult{}, fmt.Errorf("failed to chmod directory %s: %w", dirPath, err), false
 		}
 	}
 
@@ -234,7 +324,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 
 	if err := setupEG.Wait(); err != nil {
 		logger.Logger.Error("sandbox: failed to setup sandbox", "boxId", boxId, "error", err)
-		return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err)
+		return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err), false
 	}
 
 	for name, target := range options.InputFileLinks {
@@ -242,7 +332,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		targetPath := filepath.Join(boxRoot, target)
 		if err := os.Link(targetPath, linkPath); err != nil {
 			logger.Logger.Error("sandbox: failed to link input file", "boxId", boxId, "error", err, "targetPath", targetPath, "linkPath", linkPath)
-			return ExecResult{}, fmt.Errorf("failed to setup sandbox: failed to link input file: %w", err)
+			return ExecResult{}, fmt.Errorf("failed to setup sandbox: failed to link input file: %w", err), false
 		}
 	}
 
@@ -250,7 +340,7 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		readOnlyArgs, err := prepareReadOnlyFiles(boxRoot, options.ReadOnlyFiles)
 		if err != nil {
 			logger.Logger.Error("sandbox: failed to prepare read-only files", "boxId", boxId, "error", err)
-			return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err)
+			return ExecResult{}, fmt.Errorf("failed to setup sandbox: %w", err), false
 		}
 		isolateArgs = append(isolateArgs, readOnlyArgs...)
 	}
@@ -270,18 +360,22 @@ func Execute(ctx context.Context, command []string, options ExecOptions) (ExecRe
 		}
 	}
 
-	b := box{id: boxId, root: boxRoot, metadataPath: metadataPath, args: isolateArgs, wall: execWallTimeout}
+	b := box{id: boxId, root: boxRoot, metadataPath: metadataPath, args: isolateArgs, wall: execWallTimeout, cg: cg, afterCleanup: &afterCleanup}
 
-	if options.Injector != nil && options.StdioMode != "pipe" {
+	if inject {
 		res, started, err := b.runInjected(ctx, stdinFile, options)
 		if started || ctx.Err() != nil || options.InjectOnly {
-			return res, err
+			return res, err, false
 		}
 		// Nothing has run in the box yet, so run the command normally.
 		logger.Logger.Warn("sandbox: fork server failed, running the command normally", "boxId", boxId, "error", err)
+		if cg != Config.Cgroup {
+			return ExecResult{}, nil, true
+		}
 	}
 
-	return b.run(ctx, command, stdinFile, options)
+	res, err = b.run(ctx, command, stdinFile, options)
+	return res, err, false
 }
 
 // box is a sandbox that has been set up for one Execute call.
@@ -291,6 +385,10 @@ type box struct {
 	metadataPath string
 	args         []string      // isolate's --run arguments so far: the box, metadata file and directory rules
 	wall         time.Duration // the program's wall-clock limit
+	cg           bool          // whether the box uses isolate's control groups (--cg)
+	// afterCleanup are functions to run once the box has been cleaned up,
+	// which deletes the files the program wrote (charged to its cgroup).
+	afterCleanup *[]func()
 }
 
 // run runs command in the box with isolate.
@@ -310,20 +408,32 @@ func (b box) run(ctx context.Context, command []string, stdinFile string, option
 		isolateArgs = append(isolateArgs, "-s")
 	}
 
-	if options.Limit.Time.CPU >= 0 {
+	cpuLimit := options.Limit.Time.CPU >= 0 && !(b.cg && options.MainCPUOnly)
+	if cpuLimit {
 		isolateArgs = append(isolateArgs, "-t", strconv.FormatFloat(options.Limit.Time.CPU.Seconds(), 'f', 3, 64))
 	}
 
 	isolateArgs = append(isolateArgs, "-w", strconv.FormatFloat(b.wall.Seconds(), 'f', 3, 64))
 
-	if options.Limit.Memory >= 0 {
-		isolateArgs = append(isolateArgs, "-m", strconv.Itoa((options.Limit.Memory+1023)/1024))
-	}
-
-	if options.Limit.Processes >= 0 {
-		isolateArgs = append(isolateArgs, "-p"+strconv.Itoa(options.Limit.Processes))
-	} else {
+	if b.cg {
+		// The box's cgroup limits processes and CPUs; isolate sets its memory.
+		if err := setCgroupLimits(boxCgroupPath(b.id), options.Limit, false); err != nil {
+			logger.Logger.Error("sandbox: failed to set cgroup limits", "boxId", b.id, "error", err)
+			return ExecResult{}, fmt.Errorf("failed to set cgroup limits: %w", err)
+		}
+		if options.Limit.Memory >= 0 {
+			isolateArgs = append(isolateArgs, "--cg-mem="+strconv.Itoa((options.Limit.Memory+1023)/1024))
+		}
 		isolateArgs = append(isolateArgs, "-p")
+	} else {
+		if as := AddressSpaceLimit(options.Limit.Memory); as >= 0 {
+			isolateArgs = append(isolateArgs, "-m", strconv.Itoa((as+1023)/1024))
+		}
+		if options.Limit.Processes >= 0 {
+			isolateArgs = append(isolateArgs, "-p"+strconv.Itoa(options.Limit.Processes))
+		} else {
+			isolateArgs = append(isolateArgs, "-p")
+		}
 	}
 
 	if options.Limit.OpenFiles >= 0 {
@@ -373,6 +483,10 @@ func (b box) run(ctx context.Context, command []string, stdinFile string, option
 		if err != nil {
 			logger.Logger.Error("sandbox: failed to parse metadata", "boxId", b.id, "error", err, "metadataPath", b.metadataPath)
 			return fmt.Errorf("failed to parse metadata: %w", err)
+		}
+		if b.cg && options.MainCPUOnly {
+			// isolate measured the whole box, not the main process.
+			metadata.Time.CPU = 0
 		}
 		logger.Logger.Debug("sandbox: parsed metadata", "boxId", b.id, "metadataPath", b.metadataPath)
 		return nil

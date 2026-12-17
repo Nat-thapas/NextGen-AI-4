@@ -2,9 +2,19 @@
 
 This script runs *inside* the isolate sandbox (copied in as ``runner.py``). It
 reads ``config.json``, forks one child process per case, applies per-case
-limits with ``setrlimit`` plus a CPU/wall-time watchdog, and writes an
+limits, watches the cases' CPU and wall-clock time, and writes an
 isolate-style metadata file for every case. The Go side then reads each case's
 output file and metadata file.
+
+Per-case limits: when the runner was forked from a fork server with control
+groups on, every case has its own cgroup with its limits (memory, processes,
+CPUs), created by the executor. The runner gets three file descriptors per
+case (``CASE_CGROUP_FILES``, opened by the fork server: it can't open cgroup
+files itself), and each case moves itself into its cgroup before it runs
+anything. The executor then reads each case's measurements from its cgroup.
+Otherwise the limits are applied with ``setrlimit`` (the memory limit as an
+address-space limit, ``address_space`` in the config, if any), and the
+measurements are the case process's own.
 
 Forking costs time proportional to the memory the runner has mapped (~0.5 ms
 without heavy packages, ~8 ms with torch, ~4 ms when the runner was forked from
@@ -98,6 +108,12 @@ PYTEST_PREIMPORT_MODULES = [
 # Unit-mode tests (a JSON list of {"script": ..., "cwd": ...}), see unit_test_module.py.
 UNIT_TESTS_PATH = "tests.json"
 
+# The cases' cgroup files, as file descriptors 3, 4, 5, ... case after case,
+# with the number of cases in CASE_CGROUPS_ENV (see JobCgroup in fork_server.py).
+CASE_CGROUP_FILES = ("cgroup.procs", "cpu.stat", "cgroup.kill")
+CASE_CGROUPS_ENV = "NEXTGEN_AI_CASE_CGROUPS"
+FIRST_CGROUP_FD = 3
+
 
 class TimeLimit(typing.TypedDict):
     cpu: float
@@ -119,6 +135,7 @@ class Case(typing.TypedDict, total=False):
     output: str
     metadata: str
     limit: Limit
+    address_space: int  # RLIMIT_AS without a cgroup, bytes; < 0 = none
 
 
 class Config(typing.TypedDict):
@@ -126,14 +143,45 @@ class Config(typing.TypedDict):
     submission: str
     pytest_args: list[str]  # unit mode only: pytest's options, before the test
     cases: list[Case]
+    max_processes: int  # the set's processes limit
+
+
+class CaseCgroup(typing.NamedTuple):
+    """A case's cgroup files (CASE_CGROUP_FILES)."""
+
+    procs: int
+    cpu_stat: int
+    kill: int
+
+
+def case_cgroups(count: int) -> list[CaseCgroup] | None:
+    """The cases' cgroups, if the runner got them (and removes their
+    environment variable, which the cases mustn't see)."""
+    value = os.environ.pop(CASE_CGROUPS_ENV, None)
+    if value is None:
+        return None
+    if int(value) != count:
+        raise RuntimeError(f"got cgroups for {value} cases, expected {count}")
+    n = len(CASE_CGROUP_FILES)
+    return [CaseCgroup(*range(FIRST_CGROUP_FD + n * i, FIRST_CGROUP_FD + n * (i + 1))) for i in range(count)]
+
+
+def cgroup_cpu_time(fd: int) -> float:
+    """CPU time of all the processes of a cgroup, from its cpu.stat, in seconds."""
+    for line in os.pread(fd, 4096, 0).splitlines():
+        key, _, value = line.partition(b" ")
+        if key == b"usage_usec":
+            return int(value) / 1e6
+    raise ValueError("cpu.stat has no usage_usec")
 
 
 class Execution:
-    def __init__(self, idx: int, pid: int, start_time: float) -> None:
+    def __init__(self, idx: int, pid: int, start_time: float, cpu_base: float) -> None:
         self.idx = idx
         self.pid = pid
         self.fd = -1
         self.start_time = start_time
+        self.cpu_base = cpu_base  # its cgroup's CPU time before it started
 
 
 def get_proc_time(pid: int) -> float:
@@ -205,13 +253,25 @@ def reseed_after_fork() -> None:
         np_random.seed()  # no argument: fresh OS entropy
 
 
-def setup_child(case: Case, redirect_stdin: bool) -> None:
-    """Apply the case's limits and redirect stdio. Runs in the child process."""
+def setup_child(case: Case, redirect_stdin: bool, cgroup: CaseCgroup | None, cgroups_end: int) -> None:
+    """Apply the case's limits and redirect stdio. Runs in the child process.
+
+    With a cgroup, the case moves into it first, then closes every case's
+    cgroup files (FIRST_CGROUP_FD up to cgroups_end).
+    """
     limit = case["limit"]
+    if cgroup is not None:
+        os.write(cgroup.procs, b"0")
+        os.closerange(FIRST_CGROUP_FD, cgroups_end)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_MEMLOCK, (0, 0))
-    resource.setrlimit(resource.RLIMIT_NPROC, (limit["processes"], limit["processes"]))
-    resource.setrlimit(resource.RLIMIT_AS, (limit["memory"], limit["memory"]))
+    if cgroup is None:
+        # RLIMIT_NPROC counts every process of the sandbox user: the cases
+        # effectively can't start threads or processes.
+        resource.setrlimit(resource.RLIMIT_NPROC, (limit["processes"], limit["processes"]))
+    address_space = case.get("address_space", -1)
+    if cgroup is None and address_space >= 0:
+        resource.setrlimit(resource.RLIMIT_AS, (address_space, address_space))
     resource.setrlimit(resource.RLIMIT_FSIZE, (limit["output_size"], limit["output_size"]))
     resource.setrlimit(resource.RLIMIT_NOFILE, (limit["open_files"], limit["open_files"]))
 
@@ -404,7 +464,8 @@ def main() -> None:
     gc.freeze()
 
     pytest_args = config.get("pytest_args", [])
-    groups = fork_groups(len(cases))
+    cgroups = case_cgroups(len(cases))
+    groups = fork_groups(len(cases), config.get("max_processes", -1))
     mine = [groups[0]]  # the groups this process forks itself
     helpers = []
     for group in groups[1:]:
@@ -416,7 +477,7 @@ def main() -> None:
         if pid == 0:  # Helper process: runs its group, then exits
             helper = os.getpid()
             try:
-                run_cases(mode, cases, group, submission, pytest_args)
+                run_cases(mode, cases, group, submission, pytest_args, cgroups)
             except BaseException:  # its unfinished cases get no metadata (IE)
                 if os.getpid() != helper:
                     # A case process (e.g. its SystemExit): the interpreter
@@ -428,23 +489,22 @@ def main() -> None:
             flush_stdio()
             os._exit(0)
         helpers.append(pid)
-    run_cases(mode, cases, [i for group in mine for i in group], submission, pytest_args)
+    run_cases(mode, cases, [i for group in mine for i in group], submission, pytest_args, cgroups)
     for pid in helpers:
         os.waitpid(pid, 0)
 
 
-def fork_groups(count: int) -> list[range]:
+def fork_groups(count: int, max_processes: int) -> list[range]:
     """Split the cases into the groups that are forked in parallel.
 
     Up to FORK_GROUP_SIZE cases per group, in as many groups as needed. Each
     group but the first gets a helper process, which counts towards the
-    set's processes limit (RLIMIT_NPROC counts every process of the sandbox
-    user). The request only has to allow the runner plus one process per case,
-    so there are only as many groups as the limit leaves room for: with a
-    tight limit, the runner forks every case itself.
+    set's processes limit. The request only has to allow the runner plus one
+    process per case, so there are only as many groups as the limit leaves
+    room for: with a tight limit, the runner forks every case itself.
     """
     wanted = -(-count // FORK_GROUP_SIZE)
-    groups = max(1, min(wanted, 1 + spare_processes(count)))
+    groups = max(1, min(wanted, 1 + spare_processes(count, max_processes)))
     size, extra = divmod(count, groups)
     result = []
     start = 0
@@ -455,18 +515,22 @@ def fork_groups(count: int) -> list[range]:
     return result
 
 
-def spare_processes(count: int) -> int:
-    """How many more processes the sandbox user can start besides count cases.
+def spare_processes(count: int, max_processes: int) -> int:
+    """How many more processes the runner can start besides count cases.
 
-    The sandbox user's other processes are this runner and, when it was
-    forked from a fork server, the anchor: count both. (/proc can't tell:
-    isolate's hides other processes that look like root's, which the
-    non-dumpable runner and anchor do.)
+    With RLIMIT_NPROC (control groups off), it counts every process of the
+    sandbox user: this runner and, when it was forked from a fork server,
+    the anchor. Count both. (/proc can't tell: isolate's hides other
+    processes that look like root's, which the non-dumpable runner and anchor
+    do.) With control groups, the set's processes limit is the cgroup's
+    pids.max (max_processes), which counts this runner and its processes.
     """
     soft, _ = resource.getrlimit(resource.RLIMIT_NPROC)
-    if soft == resource.RLIM_INFINITY:
-        return count
-    return soft - 2 - count
+    if soft != resource.RLIM_INFINITY:
+        return soft - 2 - count
+    if max_processes >= 0:
+        return max_processes - 1 - count
+    return count
 
 
 def run_cases(
@@ -475,8 +539,10 @@ def run_cases(
     indices: typing.Sequence[int],
     submission: typing.Any,
     pytest_args: list[str],
+    cgroups: list[CaseCgroup] | None,
 ) -> None:
     """Fork the given cases, watch their limits and write their metadata."""
+    cgroups_end = FIRST_CGROUP_FD + len(CASE_CGROUP_FILES) * len(cases)
     # Note: the selector's file descriptor is inherited by every child, which
     # is why the Go side adds 1 to each case's open-file limit.
     selector = selectors.DefaultSelector()
@@ -484,12 +550,20 @@ def run_cases(
 
     for idx in indices:
         case = cases[idx]
+        # The case's cgroup is reused from earlier runs: its CPU time counts
+        # from here.
+        cpu_base = cgroup_cpu_time(cgroups[idx].cpu_stat) if cgroups is not None else 0.0
         pid = os.fork()
 
         if pid == 0:  # Child process
             try:
                 reseed_after_fork()
-                setup_child(case, redirect_stdin=(mode == "stdio"))
+                setup_child(
+                    case,
+                    redirect_stdin=(mode == "stdio"),
+                    cgroup=cgroups[idx] if cgroups is not None else None,
+                    cgroups_end=cgroups_end,
+                )
             except BaseException:  # noqa: BLE001  # any setup failure is an internal error
                 os.kill(os.getpid(), SETUP_ERROR_SIGNAL)
                 os._exit(1)  # not reached
@@ -499,7 +573,7 @@ def run_cases(
             else:
                 run_unit_child(case, pytest_args)
 
-        executions[idx] = Execution(idx, pid, time.monotonic())
+        executions[idx] = Execution(idx, pid, time.monotonic(), cpu_base)
 
     for execution in executions.values():
         execution.fd = os.pidfd_open(execution.pid, 0)
@@ -523,14 +597,23 @@ def run_cases(
 
         for execution in list(executions.values()):
             limit = cases[execution.idx]["limit"]["time"]
+            cgroup = cgroups[execution.idx] if cgroups is not None else None
             try:
-                cpu_time = get_proc_time(execution.pid)
+                if cgroup is not None:
+                    cpu_time = cgroup_cpu_time(cgroup.cpu_stat) - execution.cpu_base  # the case and its processes
+                else:
+                    cpu_time = get_proc_time(execution.pid)
             except (OSError, ValueError, IndexError):
                 cpu_time = 0.0  # couldn't read it; the wall-time check still applies
 
             if cpu_time > limit["cpu"] or current_time - execution.start_time > limit["wall"]:
                 selector.unregister(execution.fd)
                 os.close(execution.fd)
+                if cgroup is not None:
+                    try:
+                        os.write(cgroup.kill, b"1")  # with every process it started
+                    except OSError:
+                        pass  # the kill below still stops the case itself
                 os.kill(execution.pid, signal.SIGKILL)
                 _, exit_status, resource_usage = os.wait4(execution.pid, 0)
                 write_metadata(cases[execution.idx], execution, True, exit_status, resource_usage)

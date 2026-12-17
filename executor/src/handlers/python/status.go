@@ -19,14 +19,19 @@ const (
 // classify decides the status of a finished execution from its isolate-style
 // metadata, the length of its output and the limits it ran with.
 //
-// Limits are enforced by the OS (rlimits), so a program that hits one usually
-// just fails. The memory and output checks are therefore heuristics:
+// Memory:
 //
-//   - MLE: a failed run whose output shows an allocation failure (see
-//     outputShowsMemoryError), or that came close to its memory limit. The
-//     memory limit is an address-space limit, so allocations usually fail long
-//     before the measured memory (RSS) gets near it.
-//   - OLE: a failed run whose output reached its output limit.
+//   - With control groups, a program over its memory limit is killed by the
+//     OOM killer, which the metadata reports. A failed run whose output shows
+//     an allocation failure (see outputShowsMemoryError) is MLE too: e.g. a
+//     single allocation larger than the machine can provide.
+//   - Without (development only), the memory limit isn't enforced as such
+//     (see sandbox.AddressSpaceLimit): a run whose peak RSS exceeded it is MLE,
+//     as is a failed run that shows an allocation failure or came close to
+//     the limit.
+//
+// The output limit is a per-file rlimit, so a program that hits it usually
+// just fails: OLE is a failed run whose output reached its output limit.
 //
 // output is the program's output, used for the OLE and MLE checks; pass nil
 // when it can't be attributed to a single case.
@@ -41,7 +46,8 @@ func classify(meta sandbox.ExecResultMeta, output []byte, limit ExecLimit) strin
 		(limit.Time.CPU > 0 && meta.Time.CPU.Seconds() > limit.Time.CPU) ||
 		(limit.Time.Wall > 0 && meta.Time.Wall.Seconds() > limit.Time.Wall):
 		return StatusTLE
-	case limit.Memory > 0 && (meta.Memory > limit.Memory || failed && (meta.Memory > memoryThreshold || outputShowsMemoryError(output))):
+	case limit.Memory > 0 && (meta.OOMKilled || meta.Memory > limit.Memory ||
+		failed && (outputShowsMemoryError(output) || !sandbox.Config.Cgroup && meta.Memory > memoryThreshold)):
 		return StatusMLE
 	case limit.OutputSize > 0 && failed && len(output) >= limit.OutputSize:
 		return StatusOLE
@@ -95,6 +101,7 @@ func toSandboxLimit(limit ExecLimit) sandbox.ExecLimit {
 		},
 		Memory:     limit.Memory,
 		Processes:  limit.Processes,
+		CPUs:       limit.CPUs,
 		OpenFiles:  limit.OpenFiles,
 		OutputSize: limit.OutputSize,
 	}

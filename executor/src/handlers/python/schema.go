@@ -24,8 +24,9 @@ type ExecLimitTime struct {
 
 type ExecLimit struct {
 	Time       ExecLimitTime `zog:"time" json:"time"`
-	Memory     int           `zog:"memory" json:"memory"`           // bytes
+	Memory     int           `zog:"memory" json:"memory"`           // bytes, all processes together
 	Processes  int           `zog:"processes" json:"processes"`     // processes/threads
+	CPUs       float64       `zog:"cpus" json:"cpus"`               // CPUs' worth of time at once
 	OpenFiles  int           `zog:"open_files" json:"open_files"`   // file descriptors
 	OutputSize int           `zog:"output_size" json:"output_size"` // bytes, per written file
 }
@@ -116,6 +117,9 @@ type batchCase struct {
 	Output   string    `json:"output"`
 	Metadata string    `json:"metadata"`
 	Limit    ExecLimit `json:"limit"`
+	// AddressSpace is the case's RLIMIT_AS when it has no cgroup (bytes, -1 =
+	// none; see sandbox.AddressSpaceLimit).
+	AddressSpace int `json:"address_space"`
 	// Marker is a file the case creates in the box (not by the runner, so not
 	// sent to it); its existence is reported as caseOutcome.Marked.
 	Marker string `json:"-"`
@@ -126,6 +130,9 @@ type batchConfig struct {
 	Submission string      `json:"submission"`
 	PytestArgs []string    `json:"pytest_args,omitempty"` // unit mode: pytest's options, before the test
 	Cases      []batchCase `json:"cases"`
+	// MaxProcesses is the set's processes limit (for the number of helper
+	// processes the runner may start).
+	MaxProcesses int `json:"max_processes"`
 }
 
 // ---------------------------------------------------------------------------
@@ -154,8 +161,8 @@ type pytestReport struct {
 // Validation schemas
 
 // limitSchema validates a limit object. Missing fields get their default from
-// df, except that with defaultRlimits false, the memory, processes, open files
-// and output size are left at 0 for finishLimits to fill in.
+// df, except that with defaultRlimits false, the memory, processes, CPUs, open
+// files and output size are left at 0 for finishLimits to fill in.
 func limitSchema(what string, df ExecLimit, mx ExecLimit, defaultRlimits bool) *zog.StructSchema {
 	intField := func(name string, df int, mx int) *zog.NumberSchema[int] {
 		schema := zog.Int()
@@ -166,6 +173,14 @@ func limitSchema(what string, df ExecLimit, mx ExecLimit, defaultRlimits bool) *
 			GT(0, zog.Message(fmt.Sprintf("%s %s limit must be positive", what, name))).
 			LTE(mx, zog.Message(fmt.Sprintf("%s %s limit must be at most %d", what, name, mx)))
 	}
+
+	cpusField := zog.Float64()
+	if defaultRlimits {
+		cpusField = cpusField.Default(df.CPUs)
+	}
+	cpusField = cpusField.
+		GT(0, zog.Message(fmt.Sprintf("%s CPUs limit must be positive", what))).
+		LTE(mx.CPUs, zog.Message(fmt.Sprintf("%s CPUs limit must be at most %g", what, mx.CPUs)))
 
 	return zog.Struct(zog.Shape{
 		"time": zog.Struct(zog.Shape{
@@ -179,6 +194,7 @@ func limitSchema(what string, df ExecLimit, mx ExecLimit, defaultRlimits bool) *
 				LTE(mx.Time.Wall, zog.Message(fmt.Sprintf("%s wall-clock time limit must be at most %g", what, mx.Time.Wall))),
 		}),
 		"memory":     intField("memory", df.Memory, mx.Memory),
+		"CPUs":       cpusField,
 		"processes":  intField("processes", df.Processes, mx.Processes),
 		"openFiles":  intField("open files", df.OpenFiles, mx.OpenFiles),
 		"outputSize": intField("output size", df.OutputSize, mx.OutputSize),

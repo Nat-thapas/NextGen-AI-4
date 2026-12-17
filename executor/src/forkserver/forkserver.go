@@ -487,6 +487,14 @@ type jobMessage struct {
 	UID    int               `json:"uid"`
 	GID    int               `json:"gid"`
 	Limit  jobLimit          `json:"limit"`
+	Cgroup *jobCgroup        `json:"cgroup,omitempty"`
+}
+
+// jobCgroup is sandbox.InjectCgroup (see JobCgroup in fork_server.py).
+type jobCgroup struct {
+	Procs   string   `json:"procs"`
+	CPUStat string   `json:"cpu_stat"`
+	Cases   []string `json:"cases"`
 }
 
 type jobLimit struct {
@@ -517,7 +525,7 @@ func (s *Server) Inject(ctx context.Context, job sandbox.InjectJob, fds []int) (
 	if env == nil {
 		env = map[string]string{}
 	}
-	payload, err := json.Marshal(jobMessage{
+	message := jobMessage{
 		Argv:   slices.Clone(job.Argv),
 		Env:    env,
 		Cwd:    job.Cwd,
@@ -533,7 +541,11 @@ func (s *Server) Inject(ctx context.Context, job sandbox.InjectJob, fds []int) (
 			OpenFiles:  job.Limit.OpenFiles,
 			OutputSize: job.Limit.OutputSize,
 		},
-	})
+	}
+	if job.Cgroup != nil {
+		message.Cgroup = &jobCgroup{Procs: job.Cgroup.Procs, CPUStat: job.Cgroup.CPUStat, Cases: append([]string{}, job.Cgroup.Cases...)}
+	}
+	payload, err := json.Marshal(message)
 	if err != nil {
 		return sandbox.InjectResult{}, err
 	}

@@ -23,6 +23,11 @@ URI (see [Input files](#input-files)).
 The API can require an **API key** (see [Authentication](#authentication)),
 and `GET /languages` lists the available languages and versions.
 
+Sandboxes are limited and measured with **control groups** (cgroup v2): a
+program's memory, processes and CPUs are limited for all of its processes
+together, and its `time` and `memory` count all of them (see
+[Control groups](#control-groups)).
+
 Each test set picks an **isolation level**, which trades speed for isolation
 (see [Isolation levels](#isolation-levels)). Except in the strictest level,
 programs are forked from pre-started Python processes that have already
@@ -40,6 +45,7 @@ like (see [docs/FORK_SERVER.md](docs/FORK_SERVER.md)).
 - [Configuration](#configuration)
 - [Authentication](#authentication)
 - [Isolation levels](#isolation-levels)
+- [Control groups](#control-groups)
 - [Input files](#input-files)
 - [Project layout](#project-layout)
 - [Testing](#testing)
@@ -102,6 +108,7 @@ The service is Linux-only, because isolate is Linux-only.
 |---|---|
 | Go **1.26+** | Required by Fiber v3.7 (`go.mod` says `go 1.26.0`). |
 | **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
+| **Control groups** | cgroup v2, Linux 5.19+ (6.1+ recommended). The executor must run as root, and isolate's cgroup root (`cg_root` in its config, `isolate --cg --print-cg-root`) must have the `cpu`, `memory` and `pids` controllers enabled for its children (`cgroup.subtree_control`). The Docker image sets this up itself (see [docker/README.md](docker/README.md#control-groups)). Otherwise the executor refuses to start, unless `ISOLATE_CGROUP=off` (development only). |
 | Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.13`). |
 | Extra Python packages | Optional; anything submissions should be able to import (the Docker image includes numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, torch and torchvision). Same visibility rules as the next row. |
 | `pytest` and `pytest-json-report` | Required for unit tests (`pytest-json-report` only for `low` isolation). Other installed pytest plugins aren't used: unit tests run with plugin auto-loading off (see [docs/API.md § Unit sets](docs/API.md#unit-sets)). They must be installed **for each interpreter** and in a location visible inside the sandbox: system site-packages under `/usr` or `/usr/local`. A virtualenv or `pip install --user` in a home directory is **not** visible inside an isolate box. If your distro doesn't package the plugin, `sudo pip install --break-system-packages --no-deps pytest-json-report` puts it in `/usr/local/lib/python3.X/dist-packages`. |
@@ -169,6 +176,7 @@ precedence. All values are read **once at startup**.
 | `ISOLATE_PATH` | `/usr/local/bin/isolate` | Path to the isolate binary. |
 | `ISOLATE_BOXES_ROOT` | `/var/local/lib/isolate/` | Must equal isolate's `box_root`. |
 | `ISOLATE_EXTRA_DIRS` | *(empty)* | Extra comma-separated isolate directory rules, each passed as `--dir=<rule>`. For example, `/etc` exposes the host's `/etc` read-only, which apt-installed numpy/matplotlib need for Debian's `/etc/alternatives` and `/etc/matplotlibrc`. pip-installed packages don't need it. |
+| `ISOLATE_CGROUP` | `on` | `on` or `off`: limit and measure sandboxes with [control groups](#control-groups). `off` is **for development only and not supported in production**: limits are only approximated. Any other value aborts startup. |
 | `TEMP_PATH` | `/tmp/nextgen-ai-executor` | Scratch directory for metadata and reports. ⚠️ **Deleted and recreated at startup.** Never point it at a shared directory. |
 | `EXEC_WAIT_DELAY` | `5s` | Grace period for isolate's I/O to close after it is killed (`exec.Cmd.WaitDelay`). |
 | `ISOLATE_INIT_TIMEOUT` | `5s` | Timeout for `isolate --init`. |
@@ -248,7 +256,7 @@ Authorization: Bearer <key>
 | Level | Stdio sets | Unit sets | How it runs |
 |---|:-:|:-:|---|
 | `low` | — | ✅ (default) | **One** sandbox runs `pytest` over all the set's tests together. Fastest, but tests share one interpreter and only set-level limits apply: a timeout, memory blow-up or crash affects the whole set. (A syntax error in one test script only fails that test.) The heavy packages the code uses are imported before the tests start, as in `medium`, so the first test that uses one isn't charged for importing it. |
-| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case (batches of more than 16 cases in parallel groups of up to 16, each forked by its own helper process, when the set's `processes` limit leaves room) and applies per-case limits with `setrlimit` plus a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
+| `medium` | ✅ (default) | ✅ | Cases are split into batches of up to **64**. Each batch runs in **one** sandbox. Inside it, `helpers/python/batch_runner.py` imports the heavy packages the code uses (numpy, torch, …) once, then forks one process per case (batches of more than 16 cases in parallel groups of up to 16, each forked by its own helper process, when the set's `processes` limit leaves room). Each case runs in its own cgroup, inside the batch's, with its own limits (see [Control groups](#control-groups)), and a CPU/wall-time watchdog. Cases in a batch share the sandbox filesystem and user, and the pre-imported packages. See [docs/API.md § Limits](docs/API.md#medium-preimport) for how this changes reported times. |
 | `high` | ✅ | ✅ | **One sandbox per case**, with the program forked from a fork server: it starts with the heavy packages already imported. Cases are fully isolated from each other, but `time` doesn't include importing those packages and `memory` includes the fork server's memory. |
 | `extra_high` | ✅ | ✅ | **One sandbox and a new interpreter per case.** Slowest, but the most accurate measurements: use it when `time` or `memory` matters. |
 
@@ -263,6 +271,43 @@ pool of `CONCURRENT_EXEC_LIMIT` boxes.
 In `medium` and `low`, every case has its own working directory inside the
 shared sandbox (`/box/cases/<i>`), holding its input files. In `high` and
 `extra_high`, the working directory is `/box` itself.
+
+---
+
+## Control groups
+
+With `ISOLATE_CGROUP=on` (the default, and the only mode supported in
+production), every sandbox is limited and measured with cgroup v2:
+
+| | With control groups | `ISOLATE_CGROUP=off` (development only) |
+|---|---|---|
+| `memory` limit | Actual memory of all the program's processes together, including files it writes to a tmpfs box root (as in the Docker image). Swap is off. Over the limit, the OOM killer stops it: `MLE`. | Not enforced as such: an address-space limit of `memory` + 2 GiB stops runaway allocations, and a peak RSS over `memory` is reported as `MLE` afterwards. |
+| `processes` limit | All the program's processes and threads together (`pids.max`). | `RLIMIT_NPROC`, which counts every process of the sandbox user. |
+| `cpus` limit | How many CPUs' worth of time the program's processes get at once (`cpu.max`). | Not enforced. |
+| `time.cpu` limit and `time` | All the program's processes. | The main process (and the children it waited for). |
+| `memory` reported | The cgroup's peak: what the program allocated or modified itself. Pages inherited from a fork server or the batch runner don't count. | Peak RSS of the main process, including inherited pages. |
+
+How each level uses them:
+
+- **`extra_high`, and every level when no fork server is ready:** isolate
+  runs the program in the box's cgroup (`isolate --cg`), and the executor
+  writes the processes and CPUs limits to it.
+- **`high` and `low` with a fork server:** the executor creates a cgroup for
+  the program next to the box's, and the job forked by the fork server moves
+  into it before it runs anything (see
+  [docs/FORK_SERVER.md](docs/FORK_SERVER.md#limits-and-measurements)).
+- **`medium` with a fork server:** the batch gets such a cgroup with the
+  set's limits, and each case a cgroup inside it with its own. The case
+  limits and measurements are the case's own, as in `high`. Without a fork
+  server, the cases share the batch's cgroup: the set limits apply, but a
+  case's `memory` limit is only checked afterwards against its peak RSS, and
+  its `processes` limit is `RLIMIT_NPROC` (so cases can't start processes or
+  threads), as without control groups.
+
+The executor checks at startup that it runs as root and that isolate's cgroup
+root has the controllers it needs, and refuses to start otherwise. On a
+development machine where it runs without root, set `ISOLATE_CGROUP=off`.
+`GET /health` reports the mode (`cgroup`).
 
 ---
 
@@ -380,8 +425,9 @@ Other things to keep in mind:
 │   ├── sandbox/
 │   │   ├── sandbox.go           # isolate wrapper: box pool, init/run/cleanup, file I/O
 │   │   ├── inject.go            # Running a program by forking it into a box (the anchor, Injector)
+│   │   ├── cgroup.go            # Control groups: box and program cgroups, limits, measurements
 │   │   ├── metadata.go          # Parser for isolate's --meta file format
-│   │   └── config.go            # isolate paths, timeouts, concurrency
+│   │   └── config.go            # isolate paths, timeouts, concurrency, ISOLATE_CGROUP
 │   └── utils/
 │       ├── env/                 # .env loading + typed env getters
 │       ├── file/                # File copy helper
@@ -401,7 +447,8 @@ Other things to keep in mind:
 │   ├── files_test.go            # Input file and file cache tests
 │   ├── filesource_test.go       # Input files from base64 data and URIs
 │   ├── api_test.go              # Authentication, compression, languages, body limit
-│   └── forkserver_test.go       # Fork server tests (high vs extra_high, sandboxing)
+│   ├── forkserver_test.go       # Fork server tests (high vs extra_high, sandboxing)
+│   └── cgroup_test.go           # Control group limits and measurements
 ├── docs/
 │   ├── API.md                   # Request/response reference
 │   └── FORK_SERVER.md           # How fork servers work, and their security
@@ -410,7 +457,8 @@ Other things to keep in mind:
 │   ├── requirements.txt         # Python packages installed in the image
 │   ├── seccomp.json             # seccomp profile (generated)
 │   ├── generate_seccomp.py      # Generates seccomp.json from Docker's default profile
-│   └── apparmor-profile         # AppArmor profile (load on the host)
+│   ├── apparmor-profile         # AppArmor profile (load on the host)
+│   └── entrypoint.sh            # Sets up the container's control groups for isolate
 ├── Dockerfile
 ├── docker-compose.yml           # Local testing setup
 └── .env.example
@@ -436,7 +484,12 @@ The scientific-package tests skip if those packages aren't installed (visible
 inside the sandbox). If importing them fails for any other reason, they fail.
 The fork server tests that need fork servers skip unless the server reports
 them ready in `GET /health`: a local non-root server doesn't start them, so
-run the tests against the Docker container (below) to test them.
+run the tests against the Docker container (below) to test them. The same
+goes for the control group tests (`cgroup_test.go`), which skip when the
+server reports `"cgroup": false`: a local non-root server needs
+`ISOLATE_CGROUP=off` (in the environment or `.env`) to start at all. Run the
+suite both ways: locally (it covers the tests that need their own server) and
+against the container.
 
 To test a running executor instead, such as the Docker container, point the
 tests at it:
@@ -562,6 +615,11 @@ refresh the docs then too.
   (`fork_servers`, see
   [docs/FORK_SERVER.md](docs/FORK_SERVER.md#supervision-and-fallback)). It
   never needs an API key.
+- **Control groups.** Production needs `ISOLATE_CGROUP=on` (the default):
+  without it, limits are only approximated (see
+  [Control groups](#control-groups)). The executor runs as root and isolate's
+  cgroup root must delegate `cpu`, `memory` and `pids`; the Docker image's
+  entrypoint does this inside the container's own cgroup namespace.
 - **Fork servers.** A chain of four per Python version (base, light,
   scientific, torch), ~600 MiB in all. They take ~4 s to start, in the background.
   Restart the executor after upgrading Python packages. In a container, run an

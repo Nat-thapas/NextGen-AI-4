@@ -29,7 +29,8 @@ curl http://127.0.0.1:6173/health
 EXECUTOR_TEST_URL=http://127.0.0.1:6173 PYTHON_AVAILABLE_VERSIONS=3.13 go test ./tests/ -v
 ```
 
-For production, copy the security settings, the [tmpfs mounts](#tmpfs-mounts),
+For production, copy the security settings, `cgroup: private` (see
+[Control groups](#control-groups)), the [tmpfs mounts](#tmpfs-mounts),
 the [file cache volume](#file-cache-volume) and `init: true` (see
 [Other settings](#other-settings)) below into your own compose file. If you
 can tune the host's kernel, also turn on [multi-size THP](#host-tuning-multi-size-thp).
@@ -101,7 +102,8 @@ On hosts with AppArmor (Ubuntu, Debian, SUSE), Docker applies its
 `docker-default` profile, which denies **all** mounts, so isolate fails even
 with `SYS_ADMIN`. `apparmor-profile` is `docker-default` with that one rule
 replaced by the specific mounts isolate performs, all under
-`/var/lib/isolate`. That includes the read-only bind mounts of
+`/var/lib/isolate`, plus the one remount of `/sys/fs/cgroup` that the
+entrypoint does (see [Control groups](#control-groups)). That includes the read-only bind mounts of
 [input files](../README.md#input-files) from the file cache
 (`/var/cache/nextgen-ai-executor/files`): if you change `FILE_CACHE_PATH`,
 update that rule's source path too.
@@ -127,6 +129,45 @@ read-only bind mounts of input files (the full integration suite passes). If
 isolate fails with a mount error after an isolate or Docker upgrade, check
 `sudo dmesg | grep -i apparmor` (or `journalctl -k`) for `DENIED` lines with
 `operation="mount"`. They name the exact flags and paths to add.
+
+### Control groups
+
+The executor limits and measures sandboxes with cgroup v2 (see the main
+README's [Control groups](../README.md#control-groups)). In the container,
+the image's entrypoint (`docker/entrypoint.sh`) sets them up before starting
+the executor:
+
+1. It checks that the container has its **own cgroup namespace**
+   (`/proc/self/cgroup` is `0::/`), and refuses to start otherwise. With
+   `cgroup: private` in the compose file (Docker's default on cgroup v2 hosts,
+   explicit here), `/sys/fs/cgroup` is the container's own cgroup, under the
+   limits Docker sets on the container: nothing in it can affect the host or
+   other containers.
+2. Docker mounts it **read-only**. The entrypoint remounts it read-write
+   (with `CAP_SYS_ADMIN`, which isolate needs anyway). This is the only
+   change to the container's settings: no new capability, no seccomp change
+   (`mount` is already allowed for isolate), and one AppArmor rule
+   (`remount /sys/fs/cgroup/`; Docker's profile doesn't otherwise restrict
+   writes to `/sys/fs/cgroup`, it relies on the read-only mount).
+3. A cgroup whose children use controllers can't hold processes itself, so
+   it moves the container's processes (the init and itself, then the
+   executor) to a leaf, `/init`. It enables the `cpu`, `memory` and `pids`
+   controllers for the children of the root and of `/isolate`, isolate's
+   cgroup root (`cg_root` in `/etc/isolate`, which the Dockerfile sets).
+
+isolate's boxes then get `/isolate/box-<id>`, and programs run by the fork
+servers `/isolate/executor-<id>`. To run without control groups (development
+only), set `EXECUTOR_CGROUP=off` (`ISOLATE_CGROUP=off` in the container): the
+entrypoint then changes nothing.
+
+Requirements: a cgroup v2 host (all current distributions), Linux 5.19+
+(memory peak measurement; 6.1+ recommended), with the `cpu`, `memory` and
+`pids` controllers available to containers (Docker gives them by default).
+Swap accounting (`memory.swap.max`) is used if the kernel has it, to keep
+sandboxes out of swap.
+
+If the container has a memory limit (`mem_limit`), it caps all sandboxes
+together, on top of their own limits.
 
 ### Other settings
 
@@ -183,10 +224,14 @@ change. The gain should be larger on hosts with slower disks or a slower
 overlay filesystem.
 
 **Memory.** tmpfs contents count towards the container's memory (and the
-host's, if the container has no memory limit). isolate's `memory` limit is an
-address-space limit and doesn't cover files, and `output_size` limits each file
-but not the total. So a submission can fill the box root with many files, up to
-the tmpfs `size`. Keep the `size` caps:
+host's, if the container has no memory limit). They also count towards the
+`memory` limit of the program that wrote them: with
+[control groups](#control-groups), a submission can't write more to the box
+than its memory limit allows, and `output_size` limits each file. The
+executor's own files (the submission, input file copies, outputs copied out)
+count towards the container only. Without control groups (development only),
+only `output_size` applies, so a submission could fill the box root with many
+files up to the tmpfs `size`. Keep the `size` caps either way:
 
 - The box root needs room for all `CONCURRENT_EXEC_LIMIT` boxes at once. The
   default of 4 GiB is generous for typical submissions. Input files don't

@@ -108,23 +108,26 @@ sequenceDiagram
     I->>A: start in the box (namespaces, chroot, sandbox user)
     A->>A: prctl(PR_SET_DUMPABLE, 0)
     A->>E: uid, gid + fds: ipc, uts, net, pid, mnt ns,<br/>root directory, its stdout and stderr
+    E->>E: create the program's cgroup, with its limits
     E->>W: connect#59; job JSON + the 8 fds (SCM_RIGHTS)
-    W->>W: check the job (uid ≠ 0, namespaces ≠ its own)
+    W->>W: check the job (uid ≠ 0, namespaces ≠ its own),<br/>open the cgroup's files
     W->>W: setns(pid ns): its children go into the box's pid namespace
     W->>J: fork()
     W->>W: setns(own pid ns): reset
+    J->>J: move into the program's cgroup
     J->>J: setns(ipc, uts, net, mnt), chroot(box root)
     J->>J: switch to the sandbox user, no_new_privs,<br/>check capabilities are gone
     J->>J: chdir /box, redirect stdio, set env,<br/>close all other fds, apply rlimits
     J-->>W: "ok" on the status pipe
     J->>J: run the program
     W->>W: enforce CPU and wall limits (polling /proc)
-    J-->>W: exits (wait4: status, CPU time, peak RSS)
+    J-->>W: exits (wait4: status)
     W->>E: isolate-style metadata
+    E->>E: read the cgroup's CPU time, peak memory, OOM kills
     E->>A: close the socket
     A->>I: exits
     I->>I: ends the run: kills what's left in the box
-    E->>E: copy outputs, isolate --cleanup
+    E->>E: remove the cgroup, copy outputs, isolate --cleanup
 ```
 
 Details:
@@ -323,38 +326,61 @@ What differs from a new interpreter:
 
 ## Limits and measurements
 
-isolate's own limits apply only to the anchor, so the worker and the job
-enforce the program's limits themselves, the way isolate does without
-cgroups:
+isolate's own limits apply only to the anchor, which is all the box's cgroup
+holds. With control groups on (`ISOLATE_CGROUP=on`, the default, see the
+README's [Control groups](../README.md#control-groups)), the executor creates
+a cgroup for the program next to the box's (`<isolate's cg_root>/executor-<box id>`),
+writes the program's limits to it, and passes its path in the job. The worker
+opens its `cgroup.procs` and `cpu.stat`, and the job writes itself into
+`cgroup.procs` before anything else, while it's still root: from then on,
+everything it and its children do counts in the cgroup.
 
 | Limit | How |
 |---|---|
-| CPU time | The worker polls the job's CPU time in `/proc` (every 10 ms, backing off to 100 ms) and kills it with `SIGKILL` when it's over the limit. Also reported as `TLE` if the job finished over the limit, as isolate does. |
+| CPU time | The worker polls the CPU time of the program's cgroup, all its processes, in `cpu.stat` (every 10 ms, backing off to 100 ms) and kills the job with `SIGKILL` when it's over the limit. Also reported as `TLE` if the job finished over the limit, as isolate does. |
 | Wall time | The worker, the same way. Backstop: isolate kills the anchor 2 s after the program's wall limit, which ends the run and kills the job. |
-| Memory | `RLIMIT_AS`, like isolate. |
-| Processes | `RLIMIT_NPROC` = the limit **+ 1**: it counts every process of the sandbox user, and the anchor is one of them. The program can start the same number of processes as under isolate (`TestForkServerProcessLimit`). |
+| Memory | The cgroup's `memory.max`, with `memory.swap.max` 0. |
+| Processes | The cgroup's `pids.max`. |
+| CPUs | The cgroup's `cpu.max`. |
 | Open files, output size | `RLIMIT_NOFILE` (1024 if none), `RLIMIT_FSIZE`. |
 | Other | `RLIMIT_STACK` unlimited, `RLIMIT_CORE` and `RLIMIT_MEMLOCK` 0, like isolate. |
 
-Measurements come from the job's `wait4` resource usage:
+A `medium` batch runner gets a cgroup for each case too, inside its own (it
+runs in a `runner` leaf of the batch's cgroup, which holds the set's limits).
+The worker opens each case cgroup's `cgroup.procs`, `cpu.stat` and
+`cgroup.kill`, and the job passes them to the program as file descriptors 3,
+4, 5, … (with their count in `NEXTGEN_AI_CASE_CGROUPS`). The runner moves each
+case into its cgroup before the case runs anything, watches its CPU time in
+its `cpu.stat`, and kills it with everything it started through its
+`cgroup.kill`. The set-level CPU limit applies to the `runner` leaf only.
 
-- **`time`** doesn't include importing the pre-imported packages, so it is
-  lower than in `extra_high` for code that uses them. It does include
-  copy-on-write page faults and the job's exit: tearing down the inherited
-  address space costs ~4 ms of CPU time in a torch job (~10 ms without
-  [huge pages](#huge-pages)), ~1 ms in a base or light one.
-- **`memory`** (peak RSS) includes the inherited pages the job touched or
-  that were resident when it was forked: ~13 MiB for a trivial base job,
-  ~32–35 MiB for a light one,
-  ~150–160 MiB for a scientific one and ~360–380 MiB for a torch one. It says
-  little about what the program itself used.
-- **The memory limit** is an address-space limit, and the inherited address
-  space counts: the fork servers have ~0.02 GiB (base), ~0.1 GiB (light), ~0.6 GiB
-  (scientific) and ~1.2 GiB (torch) mapped. Code using torch has ~0.8 GiB of
-  the default 2 GiB limit left for itself, and must raise its limit if it
-  needs more.
+Measurements: the executor reads the program's cgroup (and each case's)
+after the job exits, before it removes the cgroup.
 
-Use `extra_high` when `time` and `memory` must be accurate.
+- **`time`** is the CPU time of the program's processes. It doesn't include
+  importing the pre-imported packages, so it is lower than in `extra_high`
+  for code that uses them. It does include copy-on-write page faults and the
+  job's exit: tearing down the inherited address space costs ~4 ms of CPU
+  time in a torch job (~10 ms without [huge pages](#huge-pages)), ~1 ms in a
+  base or light one.
+- **`memory`** is the cgroup's peak (`memory.peak`). Pages inherited from the
+  fork server stay charged to the fork server: only what the job allocated,
+  or copied by writing to an inherited page, counts. A trivial job reports
+  ~1–4 MiB whichever fork server it came from. The memory limit counts the
+  same, so code using torch has the whole limit for itself.
+- **`MLE`** comes from the cgroup's OOM kills (`memory.events`).
+
+Without control groups (`ISOLATE_CGROUP=off`, development only), the job
+gets the rlimits isolate would set instead: `RLIMIT_AS` of the memory limit
+plus 2 GiB, `RLIMIT_NPROC` of the processes limit **+ 1** (it counts every
+process of the sandbox user, and the anchor is one of them), no CPUs limit.
+`time` and `memory` then come from the job's `wait4` resource usage: `memory`
+is its peak RSS, which includes the inherited pages it touched or that were
+resident when it was forked (~13 MiB for a trivial base job, ~360–380 MiB for
+a torch one).
+
+`extra_high` still gives the most accurate `time` and `memory` for code that
+imports packages: it pays for the imports itself.
 
 ## Security
 
@@ -393,9 +419,24 @@ out of its sandbox. How that's ensured:
   or root directory, is the fork server's own. So even a bug elsewhere
   couldn't run a job outside a box.
 - **Results never go through the box.** The job's status and measurements
-  reach the executor through the worker's `wait4` and a pipe, not through
-  files in the box, so the program can't forge them or redirect a write with
-  a symlink.
+  reach the executor through the worker's `wait4`, a pipe and the cgroup
+  files, not through files in the box, so the program can't forge them or
+  redirect a write with a symlink.
+- **Cgroups.** The job moves into the program's cgroup while still root,
+  and closes its `cgroup.procs` before anything of the user's runs. Only a
+  `medium` batch runner keeps file descriptors: its cases' `cgroup.procs`,
+  `cpu.stat` and `cgroup.kill`, opened by the worker. They are files, not
+  directories, so they can't be used to reach anything else (a directory
+  descriptor from outside the chroot could be used to leave it). The kernel
+  checks a move into a cgroup against the credentials the file was opened
+  with (Linux 5.16+), so the runner can move its cases although it runs as
+  the sandbox user, and only between the cgroups of its own batch (and
+  processes of its own box: it resolves pids in the box's pid namespace).
+  Each case closes all of them before running anything. The batch's own
+  limits (its cgroup's files) are never opened for it, so nothing in the box
+  can raise them. The runner and the cases are non-dumpable (forked from a
+  job that switched users), so a case can't take the runner's descriptors
+  through `/proc` or `ptrace`.
 - **Startup probe.** Every time a fork server starts, the executor runs a
   probe job through it (without falling back) and disables the fork server
   unless the probe reports, from inside the box: not root, no capabilities,
@@ -467,6 +508,9 @@ stateDiagram-v2
   does both. Without it, the fork servers turn themselves off. The seccomp profile must
   allow `setns`, `chroot`, `pidfd_open` and `close_range`, and `madvise` for
   [huge pages](#huge-pages) (the provided `docker/seccomp.json` does).
+  With control groups on, the cgroup v2 filesystem must be writable by the
+  executor and the fork servers (root), as the Docker image's entrypoint
+  arranges.
   Huge pages also need Linux 6.1 or later, with THP not set to `never` in
   `/sys/kernel/mm/transparent_hugepage/enabled`. No AppArmor rule is needed beyond what isolate
   needs.

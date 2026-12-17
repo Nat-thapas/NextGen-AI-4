@@ -86,6 +86,7 @@ func main() {
 		return c.JSON(fiber.Map{
 			"status":          "ok",
 			"input_file_mode": python.Config.InputFileMode,
+			"cgroup":          sandbox.Config.Cgroup,
 			"fork_servers":    forkserver.States(),
 		})
 	})

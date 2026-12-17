@@ -41,6 +41,9 @@ type ConfigType struct {
 	Concurrency ConfigConcurrency
 	Path        ConfigPath
 	Timeout     ConfigTimeout
+	// Cgroup is ISOLATE_CGROUP: whether sandboxes are limited and measured
+	// with control groups (see cgroup.go). Off is for development only.
+	Cgroup bool
 }
 
 var Config = ConfigType{
@@ -66,6 +69,7 @@ var Config = ConfigType{
 		},
 		WallDefault: 300 * time.Second,
 	},
+	Cgroup: env.GetMappedEnvWithDefault("ISOLATE_CGROUP", true, map[string]bool{"on": true, "off": false}),
 }
 
 // splitList splits a comma-separated list, dropping empty entries.

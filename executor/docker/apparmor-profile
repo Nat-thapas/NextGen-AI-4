@@ -5,7 +5,9 @@
 # profile denies all mounts, but isolate builds each sandbox in a private mount
 # namespace with a tmpfs root, bind mounts and a fresh /proc. Those mount
 # operations are allowed here, including the read-only bind mounts of input
-# files from the executor's file cache; everything else matches docker-default.
+# files from the executor's file cache, plus the one remount of /sys/fs/cgroup
+# that gives isolate its control groups; everything else matches
+# docker-default.
 #
 # Load it on the host (once per boot, or install it under /etc/apparmor.d/):
 #
@@ -67,6 +69,14 @@ profile nextgen-ai-executor flags=(attach_disconnected,mediate_deleted) {
   # Each mount is followed by a remount to apply its flags.
   remount /var/lib/isolate/**,
   # --- end isolate ---
+
+  # --- control groups (docker/entrypoint.sh) ---
+  # Docker mounts the container's cgroup namespace's /sys/fs/cgroup read-only;
+  # the entrypoint remounts it read-write once, to give isolate its cgroups.
+  # Writing to cgroup files needs no rule: like docker-default, this profile
+  # doesn't deny /sys/fs/cgroup (Docker relies on the read-only mount).
+  remount /sys/fs/cgroup/,
+  # --- end control groups ---
 
   deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
   # deny write to files not in /proc/<number>/** or /proc/sys/**

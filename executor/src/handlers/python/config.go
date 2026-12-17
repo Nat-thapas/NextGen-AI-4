@@ -24,9 +24,11 @@ const (
 	InputFileModeCopy  = "copy"
 )
 
-// Memory limits are address-space limits (RLIMIT_AS), not limits on actual
-// memory use. Libraries such as numpy and torch reserve far more address space
-// than they use (importing torchvision reserves ~1 GiB), hence the high values.
+// Memory limits are limits on actual memory use, of all of a program's
+// processes together (with control groups; see sandbox.ExecLimit). Pages a
+// program inherits from a fork server or a batch runner don't count, only
+// what it allocates or modifies itself. The CPUs limit is how many CPUs' worth
+// of time a program's processes and threads get at once.
 //
 // Default CPU limits are high enough for typical code using the scientific
 // packages (sets of up to ~10 cases): importing torchvision takes ~2.2 s of CPU
@@ -34,7 +36,8 @@ const (
 // to raise the limits. In a medium batch the set-level CPU limit only counts
 // the batch runner itself (including the packages it pre-imports for the
 // cases: 5-7 s for all of them), not the cases; its wall limit (auto: 4 × CPU)
-// is what bounds the whole batch.
+// is what bounds the whole batch. The set-level memory, processes and CPUs
+// limits apply to the whole batch: the runner and its cases together.
 
 type ConfigLimitModes struct {
 	Isolated ExecLimit // a single case (high isolation, or one case of a medium batch)
@@ -118,15 +121,17 @@ var Config = ConfigType{
 			Default: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  1,
+					CPUs:       1,
 					Time:       ExecLimitTime{CPU: 5, Wall: 0}, // Wall 0 = auto
-					Memory:     2048 * mib,
+					Memory:     512 * mib,
 					OutputSize: 1 * mib,
 					OpenFiles:  16,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
+					CPUs:       8,
 					Time:       ExecLimitTime{CPU: 10, Wall: 0},
-					Memory:     2048 * mib,
+					Memory:     4096 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
 				},
@@ -134,6 +139,7 @@ var Config = ConfigType{
 			Max: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  4,
+					CPUs:       4,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
 					Memory:     8192 * mib,
 					OutputSize: 16 * mib,
@@ -141,8 +147,9 @@ var Config = ConfigType{
 				},
 				Batch: ExecLimit{
 					Processes:  256,
+					CPUs:       16,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
-					Memory:     8192 * mib,
+					Memory:     16384 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  1024,
 				},
@@ -152,15 +159,17 @@ var Config = ConfigType{
 			Default: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  1,
+					CPUs:       1,
 					Time:       ExecLimitTime{CPU: 5, Wall: 0},
-					Memory:     2048 * mib,
+					Memory:     512 * mib,
 					OutputSize: 1 * mib,
 					OpenFiles:  32,
 				},
 				Batch: ExecLimit{
 					Processes:  128,
+					CPUs:       8,
 					Time:       ExecLimitTime{CPU: 10, Wall: 0},
-					Memory:     2048 * mib,
+					Memory:     4096 * mib,
 					OutputSize: 4 * mib,
 					OpenFiles:  512,
 				},
@@ -168,6 +177,7 @@ var Config = ConfigType{
 			Max: ConfigLimitModes{
 				Isolated: ExecLimit{
 					Processes:  4,
+					CPUs:       4,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
 					Memory:     8192 * mib,
 					OutputSize: 16 * mib,
@@ -175,8 +185,9 @@ var Config = ConfigType{
 				},
 				Batch: ExecLimit{
 					Processes:  256,
+					CPUs:       16,
 					Time:       ExecLimitTime{CPU: 15, Wall: 60},
-					Memory:     8192 * mib,
+					Memory:     16384 * mib,
 					OutputSize: 16 * mib,
 					OpenFiles:  1024,
 				},

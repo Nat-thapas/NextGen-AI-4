@@ -60,6 +60,11 @@ RUN apt-get update \
         libglib2.0-0t64 \
     && rm -rf /var/lib/apt/lists/*
 
+# isolate's sandboxes get the cgroup /isolate of the container's own cgroup
+# namespace, which docker/entrypoint.sh sets up (see docker/README.md).
+RUN sed -i 's|^cg_root *=.*|cg_root = /sys/fs/cgroup/isolate|' /etc/isolate \
+    && grep -qx 'cg_root = /sys/fs/cgroup/isolate' /etc/isolate
+
 # Python packages for submissions, installed into /usr/local so they are
 # visible inside the sandbox.
 COPY docker/requirements.txt /tmp/requirements.txt
@@ -76,6 +81,7 @@ COPY helpers ./helpers
 COPY --from=build /out/executor ./executor
 # Under /usr, which isolate makes visible (read-only) inside the sandbox.
 COPY --from=build /out/anchor /usr/local/libexec/nextgen-ai-executor/anchor
+COPY docker/entrypoint.sh /usr/local/libexec/nextgen-ai-executor/entrypoint
 
 ENV HOST=0.0.0.0 \
     PORT=6173 \
@@ -88,4 +94,5 @@ ENV HOST=0.0.0.0 \
 
 EXPOSE 6173
 STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/libexec/nextgen-ai-executor/entrypoint"]
 CMD ["/opt/executor/executor"]

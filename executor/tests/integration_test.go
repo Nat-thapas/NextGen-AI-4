@@ -295,22 +295,33 @@ func mustExecute(t testing.TB, s *server, body any) response {
 	return res
 }
 
-// forkServersReady reports whether all of the server's fork servers are
-// ready (see GET /health), i.e. whether programs in every level except
-// extra_high are forked from them.
-func forkServersReady(t testing.TB, s *server) bool {
+type healthResponse struct {
+	ForkServers map[string]map[string]string `json:"fork_servers"`
+	Cgroup      bool                         `json:"cgroup"`
+}
+
+func getHealth(t testing.TB, s *server) healthResponse {
 	resp, err := http.Get(s.url + "/health")
 	if err != nil {
 		fatalf(t, "GET /health: %v", err)
 	}
 	defer resp.Body.Close()
-	var health struct {
-		ForkServers map[string]map[string]string `json:"fork_servers"`
-	}
+	var health healthResponse
 	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
 		fatalf(t, "decode /health: %v", err)
 	}
-	kinds := health.ForkServers[pythonVersion]
+	return health
+}
+
+// cgroupsOn reports whether the server limits sandboxes with control groups
+// (ISOLATE_CGROUP, see GET /health).
+func cgroupsOn(t testing.TB, s *server) bool { return getHealth(t, s).Cgroup }
+
+// forkServersReady reports whether all of the server's fork servers are
+// ready (see GET /health), i.e. whether programs in every level except
+// extra_high are forked from them.
+func forkServersReady(t testing.TB, s *server) bool {
+	kinds := getHealth(t, s).ForkServers[pythonVersion]
 	return len(kinds) > 0 && kinds["base"] == "ready" && kinds["light"] == "ready" && kinds["scientific"] == "ready" && kinds["torch"] == "ready"
 }
 
@@ -423,13 +434,17 @@ func TestValidation(t *testing.T) {
 		{"too many cases", map[string]any{"version": pythonVersion, "submission": "x", "stdio_sets": []any{map[string]any{"cases": manyCases}}}, http.StatusUnprocessableEntity},
 		{"empty request", map[string]any{"version": pythonVersion, "submission": "x"}, http.StatusOK},
 		// In medium, case limits are applied under the set limit (see TestMediumCaseLimitDefaults).
-		{"medium case memory above set", stdioRequest("x", "medium", nil, withLimit(input(""), map[string]any{"memory": 4 << 30})), http.StatusUnprocessableEntity},
+		{"medium case memory above set", stdioRequest("x", "medium", nil, withLimit(input(""), map[string]any{"memory": 6 << 30})), http.StatusUnprocessableEntity},
+		{"medium case cpus above set", stdioRequest("x", "medium", map[string]any{"cpus": 2}, withLimit(input(""), map[string]any{"cpus": 3})), http.StatusUnprocessableEntity},
+		{"cpus above maximum", stdioRequest("x", "high", nil, withLimit(input(""), map[string]any{"cpus": 5})), http.StatusUnprocessableEntity},
+		{"cpus not positive", stdioRequest("x", "high", nil, withLimit(input(""), map[string]any{"cpus": -1})), http.StatusUnprocessableEntity},
+		{"fractional cpus", stdioRequest("x", "high", nil, withLimit(input(""), map[string]any{"cpus": 0.5})), http.StatusOK},
 		{"medium case output size above set", unitRequest("x", "medium", nil, withLimit(script("pass"), map[string]any{"output_size": 8 << 20})), http.StatusUnprocessableEntity},
 		{"medium case open files not below set", stdioRequest("x", "medium", map[string]any{"open_files": 20}, withLimit(input(""), map[string]any{"open_files": 20})), http.StatusUnprocessableEntity},
 		{"medium case processes above set", stdioRequest("x", "medium", map[string]any{"processes": 3}, withLimit(input(""), map[string]any{"processes": 4})), http.StatusUnprocessableEntity},
 		{"medium set processes below batch", stdioRequest("x", "medium", map[string]any{"processes": 4}, input(""), input(""), input(""), input("")), http.StatusUnprocessableEntity},
 		{"medium set open files 1", stdioRequest("x", "medium", map[string]any{"open_files": 1}, input("")), http.StatusUnprocessableEntity},
-		{"high case memory above set default", stdioRequest("x", "high", nil, withLimit(input(""), map[string]any{"memory": 4 << 30})), http.StatusOK},
+		{"high case memory above set default", stdioRequest("x", "high", nil, withLimit(input(""), map[string]any{"memory": 6 << 30})), http.StatusOK},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -519,15 +534,21 @@ func TestStdio(t *testing.T) {
 
 // In medium, case limits the request leaves out are capped at what the set
 // limit allows (open files: one less, for the batch runner's selector, which
-// the runner adds back), instead of failing setrlimit with IE.
+// the runner adds back), instead of failing setrlimit with IE. Without
+// control groups, the memory limit is approximated with an address-space
+// limit of memory + 2 GiB; with them, there's none.
 func TestMediumCaseLimitDefaults(t *testing.T) {
 	limits := "import resource\nprint(resource.getrlimit(resource.RLIMIT_AS)[0] >> 20, resource.getrlimit(resource.RLIMIT_NOFILE)[0])"
-	setLimit := map[string]any{"memory": 1 << 30, "open_files": 10, "processes": 3}
+	setLimit := map[string]any{"memory": 256 << 20, "open_files": 10, "processes": 3}
+	want := "2304 10\n"
+	if cgroupsOn(t, defaultServer) {
+		want = "-1 10\n"
+	}
 	res := mustExecute(t, defaultServer, stdioRequest(limits, "medium", setLimit, input(""), input("")))
 	for i, r := range res.StdioSets[0] {
 		expectStatus(t, r, "OK")
-		if r.Output != "1024 10\n" {
-			t.Errorf("case %d: output = %q, want %q", i, r.Output, "1024 10\n")
+		if r.Output != want {
+			t.Errorf("case %d: output = %q, want %q", i, r.Output, want)
 		}
 	}
 }
