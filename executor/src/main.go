@@ -2,15 +2,14 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
-
-	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/middleware/compress"
 
 	"nextgen-ai-executor/executor/src/auth"
 	"nextgen-ai-executor/executor/src/filecache"
@@ -20,8 +19,10 @@ import (
 	"nextgen-ai-executor/executor/src/handlers/languages"
 	"nextgen-ai-executor/executor/src/handlers/python"
 	"nextgen-ai-executor/executor/src/sandbox"
+	"nextgen-ai-executor/executor/src/utils/compression"
 	"nextgen-ai-executor/executor/src/utils/env"
 	"nextgen-ai-executor/executor/src/utils/logger"
+	"nextgen-ai-executor/executor/src/utils/response"
 )
 
 func main() {
@@ -53,80 +54,94 @@ func main() {
 	// signalCtx is cancelled on SIGINT/SIGTERM and starts a graceful shutdown:
 	// stop accepting connections and wait up to SHUTDOWN_TIMEOUT for in-flight
 	// requests. baseCtx is cancelled after that to abort whatever is still
-	// running (those requests get a 503).
+	// running (those requests get a 503). Every request's context derives
+	// from baseCtx, and is also cancelled when its client goes away.
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 
 	shutdownTimeout := env.GetDurationEnvWithDefault("SHUTDOWN_TIMEOUT", 30*time.Second)
+	response.Compression = env.GetMappedEnvWithDefault("RESPONSE_COMPRESSION", compression.Off, compression.Levels)
+	// Applies to /python/execute, as sent and decoded. File uploads are
+	// streamed to disk and limited by FILE_MAX_SIZE instead (see handlers/files).
+	maxBodySize := env.GetSizeEnvWithDefault("MAX_REQUEST_BODY_SIZE", 16<<20)
 
-	// RESPONSE_COMPRESSION: off, or one of Fiber's compress presets.
-	compression := env.GetMappedEnvWithDefault("RESPONSE_COMPRESSION", compress.LevelDisabled, map[string]compress.Level{
-		"off":              compress.LevelDisabled,
-		"default":          compress.LevelDefault,
-		"best_speed":       compress.LevelBestSpeed,
-		"best_compression": compress.LevelBestCompression,
-	})
-
-	app := fiber.New(fiber.Config{
-		// Applies to /python/execute (after decoding any Content-Encoding).
-		// File uploads are streamed to disk and limited by FILE_MAX_SIZE
-		// instead (see handlers/files).
-		BodyLimit:         int(env.GetSizeEnvWithDefault("MAX_REQUEST_BODY_SIZE", 16<<20)),
-		StreamRequestBody: true,
-	})
-
-	if compression != compress.LevelDisabled {
-		app.Use(compress.New(compress.Config{Level: compression}))
-	}
-	app.Use(auth.Middleware("/health"))
-
-	app.Get("/health", func(c fiber.Ctx) error {
-		return c.JSON(fiber.Map{
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		response.JSON(w, r, http.StatusOK, map[string]any{
 			"status":          "ok",
 			"input_file_mode": python.Config.InputFileMode,
 			"fork_servers":    forkserver.States(),
 		})
 	})
+	pythonHandler := python.NewHandler(baseCtx, maxBodySize)
+	pythonHandler.Register(mux)
+	files.Register(mux)
+	languages.Register(mux, []languages.Language{{Name: "python", Versions: python.Config.Versions}})
 
-	pythonHandler := python.NewHandler(baseCtx)
-	pythonHandler.Register(app)
-	files.Register(app)
-	languages.Register(app, []languages.Language{{Name: "python", Versions: python.Config.Versions}})
+	listener, err := listen()
+	if err != nil {
+		log.Fatalf("failed to listen: %v\n", err)
+	}
+	logger.Logger.Info("listening", "address", listener.Addr().String())
 
-	listenConfig := fiber.ListenConfig{
-		GracefulContext: signalCtx,
-		ShutdownTimeout: shutdownTimeout,
+	server := &http.Server{
+		Handler:     auth.Middleware(mux, "/health"),
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+	}
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	var shutdownErr error
+	select {
+	case err = <-serveErr:
+	case <-signalCtx.Done():
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutdownErr = server.Shutdown(ctx)
+		cancel()
 	}
 
-	var address string
-	if socketPath := os.Getenv("SOCKET_PATH"); socketPath != "" {
-		address = socketPath
-		listenConfig.ListenerNetwork = fiber.NetworkUnix
-		listenConfig.UnixSocketFileMode = 0777
-	} else {
-		port := os.Getenv("PORT")
-		if port == "" {
-			port = "6173"
-		}
-		address = fmt.Sprintf("%s:%s", os.Getenv("HOST"), port)
-		listenConfig.ListenerNetwork = fiber.NetworkTCP
-	}
-
-	err := app.Listen(address, listenConfig)
-
-	// Listen returns once the server has shut down (or failed to start).
-	// Abort anything still running and wait for its sandboxes to be cleaned up.
+	// Abort anything still running, let those requests send their 503 and wait
+	// for their sandboxes to be cleaned up.
 	cancelBase()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_ = server.Shutdown(ctx)
+	cancel()
 	pythonHandler.Wait()
+	_ = server.Close()
 	stopForkServers()
 
-	if err != nil && signalCtx.Err() == nil {
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("server stopped with error: %v\n", err)
 	}
-	if err != nil {
-		logger.Logger.Warn("graceful shutdown timed out; in-flight executions were aborted", "error", err)
+	if shutdownErr != nil {
+		logger.Logger.Warn("graceful shutdown timed out; in-flight executions were aborted", "error", shutdownErr)
 	}
 	logger.Logger.Info("server stopped")
+}
+
+// listen opens the Unix socket SOCKET_PATH, or if that is empty, the TCP
+// address HOST:PORT.
+func listen() (net.Listener, error) {
+	if socketPath := os.Getenv("SOCKET_PATH"); socketPath != "" {
+		// Remove a socket left behind by a previous run.
+		if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		listener, err := net.Listen("unix", socketPath)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(socketPath, 0777); err != nil {
+			listener.Close()
+			return nil, err
+		}
+		return listener, nil
+	}
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "6173"
+	}
+	return net.Listen("tcp", net.JoinHostPort(os.Getenv("HOST"), port))
 }

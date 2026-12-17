@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -14,10 +16,10 @@ import (
 
 	"github.com/Oudwins/zog"
 	"github.com/Oudwins/zog/parsers/zjson"
-	"github.com/gofiber/fiber/v3"
 	"golang.org/x/sync/errgroup"
 
 	"nextgen-ai-executor/executor/src/sandbox"
+	"nextgen-ai-executor/executor/src/utils/compression"
 	"nextgen-ai-executor/executor/src/utils/logger"
 	"nextgen-ai-executor/executor/src/utils/response"
 )
@@ -64,66 +66,113 @@ func inputPaths(extra map[string]sandbox.ExecFilePath) map[string]sandbox.ExecFi
 	return paths
 }
 
-func (h *Handler) execute(c fiber.Ctx) error {
+// errBodyTooLarge is returned by readBody when the body, as sent or decoded,
+// is larger than the limit.
+var errBodyTooLarge = errors.New("request body too large")
+
+// readBody reads the request body, decoding its Content-Encoding. Both the
+// body as sent and the decoded body are limited to limit bytes.
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	if r.ContentLength > limit {
+		return nil, errBodyTooLarge
+	}
+	raw := http.MaxBytesReader(w, r.Body, limit)
+	body, err := decodeBody(r.Header.Get("Content-Encoding"), raw, limit)
+	if err == nil {
+		// Read the body as sent to its end, past the end of the encoded
+		// data: only then does the server notice a client disconnecting.
+		_, err = io.Copy(io.Discard, raw)
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		err = errBodyTooLarge
+	}
+	return body, err
+}
+
+func decodeBody(coding string, r io.Reader, limit int64) ([]byte, error) {
+	decoded, err := compression.NewReader(coding, r)
+	if err != nil {
+		return nil, err
+	}
+	defer decoded.Close()
+	body, err := io.ReadAll(io.LimitReader(decoded, limit+1))
+	if err == nil && int64(len(body)) > limit {
+		err = errBodyTooLarge
+	}
+	return body, err
+}
+
+func (h *Handler) execute(w http.ResponseWriter, r *http.Request) {
 	h.inflight.Add(1)
 	defer h.inflight.Done()
 
-	// Body() decodes a Content-Encoding (gzip, br, deflate, zstd), applies the
-	// body limit itself (to the decoded size too) and sets the status when it
-	// fails: 413 when the body is too large, 415 for an unknown encoding.
-	body := c.Body()
-	switch c.Response().StatusCode() {
-	case fiber.StatusRequestEntityTooLarge:
-		return response.Error(c, fiber.StatusRequestEntityTooLarge,
-			fmt.Sprintf("the request body is larger than the maximum of %d bytes", c.App().Config().BodyLimit))
-	case fiber.StatusUnsupportedMediaType, fiber.StatusNotImplemented:
-		return response.Error(c, fiber.StatusUnsupportedMediaType,
-			"unsupported Content-Encoding; use gzip, br, deflate or zstd")
+	body, err := readBody(w, r, h.maxBodySize)
+	switch {
+	case errors.Is(err, errBodyTooLarge):
+		response.Error(w, r, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("the request body is larger than the maximum of %d bytes", h.maxBodySize))
+		return
+	case errors.Is(err, compression.ErrUnsupported):
+		response.Error(w, r, http.StatusUnsupportedMediaType, "unsupported Content-Encoding; use gzip, br, deflate or zstd")
+		return
+	case err != nil:
+		response.Error(w, r, http.StatusBadRequest, fmt.Sprintf("failed to read the request body: %v", err))
+		return
 	}
 
 	data := ExecData{}
 	if errs := ExecDataSchema.Parse(zjson.Decode(bytes.NewReader(body)), &data); errs != nil {
 		if errs[0].Code == "invalid_json" {
-			return response.Error(c, fiber.StatusBadRequest, fmt.Sprintf("JSON parse error: %s", errs[0].Err.Error()))
+			response.Error(w, r, http.StatusBadRequest, fmt.Sprintf("JSON parse error: %s", errs[0].Err.Error()))
+			return
 		}
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(zog.Issues.Treeify(errs))
+		response.JSON(w, r, http.StatusUnprocessableEntity, zog.Issues.Treeify(errs))
+		return
 	}
 	if errs := data.finishLimits(); len(errs) > 0 {
-		return c.Status(fiber.StatusUnprocessableEntity).JSON(zog.Issues.Treeify(errs))
+		response.JSON(w, r, http.StatusUnprocessableEntity, zog.Issues.Treeify(errs))
+		return
 	}
+
+	// The request's context is cancelled when the client goes away or when a
+	// shutdown times out (it derives from h.baseCtx). Either stops the work.
+	reqCtx := r.Context()
 
 	// Pin the input files so they stay in the cache until the request is done,
 	// adding the missing ones from their base64 data or URI first.
 	if sources := data.fileSources(); len(sources) > 0 {
-		release, ok, err := acquireFiles(h.baseCtx, c, sources)
+		release, ok := acquireFiles(w, r, sources)
 		if !ok {
-			return err
+			return
 		}
 		defer release()
 	}
 
 	e := newExecution(data)
 
-	// The first fatal error (no box available, or shutdown) cancels ctx, which
-	// stops every other sandbox of this request.
-	g, ctx := errgroup.WithContext(h.baseCtx)
+	// The first fatal error (no box available, shutdown or the client going
+	// away) cancels ctx, which stops every other sandbox of this request.
+	g, ctx := errgroup.WithContext(reqCtx)
 	e.schedule(ctx, g)
 
 	if err := g.Wait(); err != nil {
 		switch {
 		case errors.Is(err, sandbox.ErrNoBoxAvailable):
 			logger.Logger.Warn("handlers/python: no sandbox box available, rejecting request", "timeout", sandbox.Config.Timeout.BoxWait)
-			return response.Error(c, fiber.StatusServiceUnavailable,
+			response.Error(w, r, http.StatusServiceUnavailable,
 				fmt.Sprintf("no sandbox became available within %s; try again later", sandbox.Config.Timeout.BoxWait))
 		case h.baseCtx.Err() != nil:
-			return response.Error(c, fiber.StatusServiceUnavailable, "the executor is shutting down")
+			response.Error(w, r, http.StatusServiceUnavailable, "the executor is shutting down")
+		case reqCtx.Err() != nil:
+			logger.Logger.Info("handlers/python: the client went away; its execution was stopped")
 		default:
 			logger.Logger.Error("handlers/python: execution failed", "error", err)
-			return response.Error(c, fiber.StatusInternalServerError, "internal error")
+			response.Error(w, r, http.StatusInternalServerError, "internal error")
 		}
+		return
 	}
 
-	return c.Status(fiber.StatusOK).JSON(e.result)
+	response.JSON(w, r, http.StatusOK, e.result)
 }
 
 func newExecution(data ExecData) *execution {

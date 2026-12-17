@@ -1,16 +1,14 @@
 package python
 
 import (
-	"context"
 	"errors"
 	"maps"
+	"net/http"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-
-	"github.com/gofiber/fiber/v3"
 
 	"nextgen-ai-executor/executor/src/filecache"
 	"nextgen-ai-executor/executor/src/filesource"
@@ -122,8 +120,9 @@ type fileFailure struct {
 // acquireFiles pins every input file of the request in the cache, fetching
 // the ones that aren't cached from their sources first. On success, call
 // release once the request is done. Otherwise it writes the error response
-// and returns ok false.
-func acquireFiles(ctx context.Context, c fiber.Ctx, sources map[string]filesource.Source) (release func(), ok bool, err error) {
+// (unless the client went away) and returns ok false.
+func acquireFiles(w http.ResponseWriter, r *http.Request, sources map[string]filesource.Source) (release func(), ok bool) {
+	ctx := r.Context()
 	releaseCached, missing := filecache.Acquire(slices.Collect(maps.Keys(sources)))
 
 	var noSource []string
@@ -134,12 +133,13 @@ func acquireFiles(ctx context.Context, c fiber.Ctx, sources map[string]filesourc
 	}
 	if len(noSource) > 0 {
 		releaseCached()
-		return nil, false, response.Error(c, fiber.StatusConflict,
+		response.Error(w, r, http.StatusConflict,
 			"some input files are not in the file cache and have no base64 or uri; upload them with PUT /files/<sha256> and retry",
-			fiber.Map{"missing": noSource})
+			map[string]any{"missing": noSource})
+		return nil, false
 	}
 	if len(missing) == 0 {
-		return releaseCached, true, nil
+		return releaseCached, true
 	}
 
 	releases := make([]func(), len(missing))
@@ -187,24 +187,28 @@ func acquireFiles(ctx context.Context, c fiber.Ctx, sources map[string]filesourc
 		failed = append(failed, fileFailure{Sha256: missing[i], Error: err.Error()})
 	}
 	if len(failed) == 0 {
-		return releaseAll, true, nil
+		return releaseAll, true
 	}
 	releaseAll()
+	if ctx.Err() != nil {
+		return nil, false // the client went away, or the server is shutting down
+	}
 
 	// The most actionable status wins: fix the request first, retrying won't help.
 	var status int
 	var message string
 	switch {
 	case kinds[filesource.KindInternal]:
-		status, message = fiber.StatusInternalServerError, "internal error"
+		status, message = http.StatusInternalServerError, "internal error"
 	case kinds[filesource.KindInvalid]:
-		status, message = fiber.StatusUnprocessableEntity, "some input files could not be added to the file cache"
+		status, message = http.StatusUnprocessableEntity, "some input files could not be added to the file cache"
 	case kinds[filesource.KindNoSpace]:
-		status, message = fiber.StatusInsufficientStorage, "the file cache is full of files in use; try again later"
+		status, message = http.StatusInsufficientStorage, "the file cache is full of files in use; try again later"
 	default:
-		status, message = fiber.StatusBadGateway, "some input files could not be fetched from their uri"
+		status, message = http.StatusBadGateway, "some input files could not be fetched from their uri"
 	}
-	return nil, false, response.Error(c, status, message, fiber.Map{"failed": failed})
+	response.Error(w, r, status, message, map[string]any{"failed": failed})
+	return nil, false
 }
 
 // boxFiles collects the input files and working directories of one sandbox.

@@ -56,10 +56,12 @@ var (
 )
 
 type server struct {
-	url  string
-	cmd  *exec.Cmd
-	log  *bytes.Buffer
-	done chan struct{} // closed when the process has exited
+	url           string
+	cmd           *exec.Cmd
+	log           *bytes.Buffer
+	done          chan struct{} // closed when the process has exited
+	tempPath      string        // TEMP_PATH (servers the tests start)
+	fileCachePath string        // FILE_CACHE_PATH (servers the tests start)
 }
 
 func TestMain(m *testing.M) {
@@ -196,7 +198,8 @@ func startServer(overrides map[string]string) (*server, error) {
 		return nil, err
 	}
 
-	s := &server{url: fmt.Sprintf("http://127.0.0.1:%d", port), cmd: cmd, log: logBuf, done: make(chan struct{})}
+	s := &server{url: fmt.Sprintf("http://127.0.0.1:%d", port), cmd: cmd, log: logBuf, done: make(chan struct{}),
+		tempPath: env["TEMP_PATH"], fileCachePath: env["FILE_CACHE_PATH"]}
 	go func() { _ = cmd.Wait(); close(s.done) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {

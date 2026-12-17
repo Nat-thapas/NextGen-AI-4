@@ -11,11 +11,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
-
-	"github.com/gofiber/fiber/v3"
 
 	"nextgen-ai-executor/executor/src/utils/env"
 	"nextgen-ai-executor/executor/src/utils/response"
@@ -90,17 +89,15 @@ func readKeysFile(path string) ([]string, error) {
 // Middleware rejects requests without a valid API key with 401, except for
 // the paths in public (any method). It runs before the body is read, so
 // rejected uploads aren't received. It does nothing when auth is off.
-func Middleware(public ...string) fiber.Handler {
-	return func(c fiber.Ctx) error {
-		if !Config.Enabled || slices.Contains(public, c.Path()) {
-			return c.Next()
+func Middleware(next http.Handler, public ...string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if Config.Enabled && !slices.Contains(public, r.URL.Path) && !valid(r.Header.Get("Authorization")) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="executor"`)
+			response.Error(w, r, http.StatusUnauthorized, "a valid API key is required: send it as \"Authorization: Bearer <key>\"")
+			return
 		}
-		if !valid(c.Get(fiber.HeaderAuthorization)) {
-			c.Set(fiber.HeaderWWWAuthenticate, `Bearer realm="executor"`)
-			return response.Error(c, fiber.StatusUnauthorized, "a valid API key is required: send it as \"Authorization: Bearer <key>\"")
-		}
-		return c.Next()
-	}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func valid(header string) bool {

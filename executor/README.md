@@ -2,8 +2,8 @@
 
 A small HTTP service that runs **user-submitted Python code** inside the
 [isolate](https://github.com/ioi/isolate) sandbox and returns judge-style
-results (output, status, CPU time, memory). It is built with
-[Go Fiber v3](https://github.com/gofiber/fiber) and is meant to sit behind
+results (output, status, CPU time, memory). It is built on Go's standard
+`net/http` server, with no web framework, and is meant to sit behind
 the NextGen AI backend, usually reached over a Unix socket.
 
 It supports two kinds of tests:
@@ -100,7 +100,7 @@ The service is Linux-only, because isolate is Linux-only.
 
 | Component | Notes |
 |---|---|
-| Go **1.26+** | Required by Fiber v3.7 (`go.mod` says `go 1.26.0`). |
+| Go **1.26+** | `go.mod` says `go 1.26.0`. |
 | **isolate** | Must be runnable by the service user, which usually means root or membership in the `isolate` group when it is installed setuid. `ISOLATE_PATH` and `ISOLATE_BOXES_ROOT` **must match your install** (see below). |
 | Python interpreter(s) | One for each version listed in `PYTHON_AVAILABLE_VERSIONS`, found by substituting the version into `PYTHON_PATH` (e.g. `/usr/bin/python3.13`). |
 | Extra Python packages | Optional; anything submissions should be able to import (the Docker image includes numpy, pandas, scipy, scikit-learn, opencv-python, matplotlib, torch and torchvision). Same visibility rules as the next row. |
@@ -162,7 +162,7 @@ precedence. All values are read **once at startup**.
 | `AUTH` | *(on if any key is set)* | `on` or `off`: require an API key on every endpoint except `GET /health` (see [Authentication](#authentication)). `on` without keys, or any other value, aborts startup. `off` ignores the keys. |
 | `API_KEYS` | *(empty)* | Comma-separated API keys, each at least 32 characters. |
 | `API_KEYS_FILE` | *(empty)* | File with more API keys, one per line (blank lines and lines starting with `#` are ignored), e.g. a Docker or Kubernetes secret. Read once at startup. |
-| `RESPONSE_COMPRESSION` | `off` | Compress responses for clients that accept it (`Accept-Encoding`: br, zstd, gzip or deflate): `off`, or one of Fiber's presets: `default`, `best_speed` or `best_compression`. Any other value aborts startup. Compressed requests are always accepted. |
+| `RESPONSE_COMPRESSION` | `off` | Compress responses for clients that accept it (`Accept-Encoding`: br, zstd, gzip or deflate): `off`, `default`, `best_speed` or `best_compression`. Bodies under 512 bytes are sent uncompressed. Any other value aborts startup. Compressed requests are always accepted. |
 | `SHUTDOWN_TIMEOUT` | `30s` | On SIGINT/SIGTERM, how long to wait for in-flight requests before aborting them (they get `503`). Give your container runtime a longer stop grace period than this (e.g. compose `stop_grace_period`). |
 | `LOG_LEVEL` | `WARN` | `DEBUG`, `INFO`, `WARN`/`WARNING` or `ERROR`. Any other value aborts startup. Logs go to stdout in slog text format. |
 | `CONCURRENT_EXEC_LIMIT` | `16` | Number of isolate boxes, i.e. the maximum number of sandboxes running at once. Box IDs `0 … N-1` are used. |
@@ -348,7 +348,7 @@ Other things to keep in mind:
 ```
 .
 ├── src/
-│   ├── main.go                  # Entry point: Fiber app, middleware, listener, /health, graceful shutdown
+│   ├── main.go                  # Entry point: HTTP server, routes, listener, /health, graceful shutdown
 │   ├── auth/
 │   │   └── auth.go              # Optional API key authentication (AUTH, API_KEYS*)
 │   ├── forkserver/
@@ -361,9 +361,9 @@ Other things to keep in mind:
 │   │   ├── filesource.go        # Adding input files to the cache from base64 data, file:// and http(s):// URIs
 │   │   └── config.go            # FILE_URI_* and FILE_FETCH_TIMEOUT settings
 │   ├── handlers/files/
-│   │   └── handler.go           # PUT/HEAD /files/:sha256
+│   │   └── handler.go           # PUT/HEAD /files/{sha256}
 │   ├── handlers/languages/
-│   │   └── handler.go           # GET /languages, GET /languages/:name
+│   │   └── handler.go           # GET /languages, GET /languages/{name}
 │   ├── handlers/python/
 │   │   ├── handler.go           # Handler type, route registration (POST /python/execute)
 │   │   ├── execute.go           # Request parsing and scheduling, error responses
@@ -383,10 +383,11 @@ Other things to keep in mind:
 │   │   ├── metadata.go          # Parser for isolate's --meta file format
 │   │   └── config.go            # isolate paths, timeouts, concurrency
 │   └── utils/
+│       ├── compression/         # Content codings: request decoding, response compression
 │       ├── env/                 # .env loading + typed env getters
 │       ├── file/                # File copy helper
 │       ├── logger/              # slog logger
-│       └── response/            # Error response helper
+│       └── response/            # JSON and error response helpers (compresses responses)
 ├── helpers/anchor/
 │   └── anchor.c                 # Fork servers' anchor: hands a sandbox's namespaces to the executor (runs inside the sandbox)
 ├── helpers/python/
@@ -453,7 +454,7 @@ environment or `.env`), and also start a server in the other mode to test it.
 If that executor requires an API key, set `EXECUTOR_TEST_API_KEY` too. Servers
 the tests start themselves require a generated key.
 
-The tests that need their own server (box-wait timeout, graceful shutdown,
+The tests that need their own server (box-wait timeout, client disconnects, graceful shutdown,
 body and cache size limits, cache persistence, the other input file mode and
 the startup check, authentication, compression, file URIs) are skipped in that
 mode.
@@ -600,8 +601,8 @@ refresh the docs then too.
   its disk use.
 - **Queueing.** Work waits up to `ISOLATE_BOX_WAIT_TIMEOUT` for a free box.
   After that the request is aborted with `503`, and its running sandboxes are
-  stopped. Fiber can't detect client disconnects, so a client that gives up
-  does **not** cancel its work.
+  stopped. A client that disconnects cancels its request the same way: its
+  sandboxes are stopped and their boxes freed.
 - **Shutdown.** SIGINT/SIGTERM stops accepting connections and waits up to
   `SHUTDOWN_TIMEOUT` for in-flight requests. Requests still running after that
   are aborted with `503`, and their boxes are cleaned up before exit.

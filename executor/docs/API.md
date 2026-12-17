@@ -472,12 +472,16 @@ More unit `low` details:
 | `409 Conflict` | Some [input files](#input-files) are not in the file cache and have no `base64` or `uri`. Nothing was run. Upload them (`PUT /files/<sha256>`) and retry. | `{"errors": ["some input files are not in the file cache and have no base64 or uri; ..."], "properties": {}, "missing": ["<sha256>", ...]}`. `missing` is sorted and has no duplicates. |
 | `413 Request Entity Too Large` | The body, or the decompressed body, is larger than `MAX_REQUEST_BODY_SIZE` (default 16 MiB). | `{"errors": ["the request body is larger than the maximum of 16777216 bytes"], "properties": {}}` |
 | `415 Unsupported Media Type` | Unknown `Content-Encoding`. | error body |
+| `400 Bad Request` (body) | The body can't be read, e.g. it isn't valid for its `Content-Encoding`. | `{"errors": ["failed to read the request body: <detail>"], "properties": {}}` |
 | `422 Unprocessable Entity` (input files) | An input file's `base64` or `uri` is unusable: invalid base64, a `uri` that isn't allowed (`file://` disabled or outside the allowed directories, not a regular file, URL not matching the allowed prefixes, non-public address blocked), content that doesn't match `sha256`, or a file larger than `FILE_MAX_SIZE`. Nothing was run. | `{"errors": ["some input files could not be added to the file cache"], "properties": {}, "failed": [{"sha256": "...", "error": "..."}]}` (also for `502` and `507`). |
 | `502 Bad Gateway` | An input file's `uri` couldn't be read: connection failure, an answer other than `200`, more than 5 redirects, a timeout (`FILE_FETCH_TIMEOUT`, default 60 s), or a `file://` path that doesn't exist or can't be read. If some files gave `422` errors too, the status is `422`. Nothing was run. | as above, with `failed`. A URL's query isn't repeated in `error`. |
 | `507 Insufficient Storage` | An input file doesn't fit in the file cache even after evicting every file not in use. Retry later. | as above, with `failed` |
 | `503 Service Unavailable` | Some part of the request waited longer than `ISOLATE_BOX_WAIT_TIMEOUT` (default 60 s) for a free sandbox, or the server is shutting down. Nothing is returned for the request's other cases; retry later. | `{"errors": ["no sandbox became available within 1m0s; try again later"], "properties": {}}` |
 | `500 Internal Server Error` | Unexpected failure in the service itself. | `{"errors": ["internal error"], "properties": {}}` |
-| `404` / `405` | Wrong path or method. | Fiber's default error body. |
+| `404` / `405` | Wrong path or method. | A plain-text body (`405` also sends `Allow`). |
+
+A client that disconnects before the response cancels its request: its
+running sandboxes are stopped and nothing more is run.
 
 The `422` body mirrors the shape of the request. Objects get `properties`,
 arrays get `items` (index-aligned), and every node has an `errors` list.

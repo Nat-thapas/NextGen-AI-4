@@ -1,11 +1,11 @@
 // Package languages lists the languages the executor runs and their versions:
 //
 //	GET /languages         every language
-//	GET /languages/:name   one language
+//	GET /languages/{name}  one language
 package languages
 
 import (
-	"github.com/gofiber/fiber/v3"
+	"net/http"
 
 	"nextgen-ai-executor/executor/src/utils/response"
 )
@@ -16,17 +16,18 @@ type Language struct {
 	Versions []string `json:"versions"`
 }
 
-func Register(app *fiber.App, languages []Language) {
-	app.Get("/languages", func(c fiber.Ctx) error {
-		return c.JSON(fiber.Map{"languages": languages})
+func Register(mux *http.ServeMux, languages []Language) {
+	mux.HandleFunc("GET /languages", func(w http.ResponseWriter, r *http.Request) {
+		response.JSON(w, r, http.StatusOK, map[string]any{"languages": languages})
 	})
-	app.Get("/languages/:name", func(c fiber.Ctx) error {
-		name := c.Params("name")
+	mux.HandleFunc("GET /languages/{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
 		for _, l := range languages {
 			if l.Name == name {
-				return c.JSON(l)
+				response.JSON(w, r, http.StatusOK, l)
+				return
 			}
 		}
-		return response.Error(c, fiber.StatusNotFound, "unknown language")
+		response.Error(w, r, http.StatusNotFound, "unknown language")
 	})
 }
