@@ -444,6 +444,82 @@ func TestValidation(t *testing.T) {
 	}
 }
 
+// TestUnknownKeys checks that every object in a request rejects keys it doesn't
+// know, with the issue on that object's node of the error tree.
+func TestUnknownKeys(t *testing.T) {
+	file := func(extra map[string]any) map[string]any {
+		f := map[string]any{"path": "a.txt", "sha256": strings.Repeat("0", 64)}
+		for k, v := range extra {
+			f[k] = v
+		}
+		return f
+	}
+	stdioSet := func(set map[string]any) map[string]any {
+		return map[string]any{"version": pythonVersion, "submission": "x", "stdio_sets": []any{set}}
+	}
+	unitSet := func(set map[string]any) map[string]any {
+		return map[string]any{"version": pythonVersion, "submission": "x", "unit_sets": []any{set}}
+	}
+
+	tests := []struct {
+		name string
+		body any
+		path []any // to the node in the error tree
+		key  string
+	}{
+		{"request", map[string]any{"version": pythonVersion, "submission": "x", "stdioSets": []any{}},
+			nil, "stdioSets"},
+		{"stdio set", stdioSet(map[string]any{"isolationLevel": "high"}),
+			[]any{"properties", "stdio_sets", "items", 0}, "isolationLevel"},
+		{"stdio case", stdioSet(map[string]any{"cases": []any{map[string]any{"stdin": "1"}}}),
+			[]any{"properties", "stdio_sets", "items", 0, "cases", "items", 0}, "stdin"},
+		{"unit set", unitSet(map[string]any{"tests": []any{}}),
+			[]any{"properties", "unit_sets", "items", 0}, "tests"},
+		{"unit case", unitSet(map[string]any{"cases": []any{map[string]any{"script": "pass", "name": "t"}}}),
+			[]any{"properties", "unit_sets", "items", 0, "cases", "items", 0}, "name"},
+		{"limit", stdioSet(map[string]any{"limit": map[string]any{"mem": 1}}),
+			[]any{"properties", "stdio_sets", "items", 0, "limit"}, "mem"},
+		{"time limit", stdioSet(map[string]any{"limit": map[string]any{"time": map[string]any{"user": 1}}}),
+			[]any{"properties", "stdio_sets", "items", 0, "limit", "time"}, "user"},
+		{"file", stdioSet(map[string]any{"files": []any{file(map[string]any{"name": "a.txt"})}}),
+			[]any{"properties", "stdio_sets", "items", 0, "files", "items", 0}, "name"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, raw := post(t, defaultServer, "/python/execute", tc.body)
+			if status != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422: %s", status, raw)
+			}
+			var node any
+			if err := json.Unmarshal(raw, &node); err != nil {
+				t.Fatalf("decode: %v: %s", err, raw)
+			}
+			for _, step := range tc.path {
+				switch s := step.(type) {
+				case string:
+					m, _ := node.(map[string]any)
+					node = m[s]
+				case int:
+					l, _ := node.([]any)
+					if s >= len(l) {
+						t.Fatalf("no error node at %v: %s", tc.path, raw)
+					}
+					node = l[s]
+				}
+			}
+			m, _ := node.(map[string]any)
+			errs, _ := m["errors"].([]any)
+			if len(errs) != 1 || !strings.Contains(fmt.Sprint(errs[0]), tc.key) {
+				t.Errorf("errors at %v = %v, want one naming %q: %s", tc.path, errs, tc.key, raw)
+			}
+		})
+	}
+
+	t.Run("known key set to null", func(t *testing.T) {
+		mustExecute(t, defaultServer, map[string]any{"version": pythonVersion, "submission": "x", "colored_diagnostics": nil})
+	})
+}
+
 func TestStdio(t *testing.T) {
 	for _, level := range []string{"medium", "high", "extra_high"} {
 		t.Run(level, func(t *testing.T) {

@@ -41,8 +41,9 @@ on, responses are compressed for clients that send `Accept-Encoding`.
 ## Request
 
 > ⚠️ **All keys are `snake_case`.** Unknown keys, including camelCase spellings
-> such as `stdioSets` or `isolationLevel`, are **silently ignored**. Their
-> defaults apply instead.
+> such as `stdioSets` or `isolationLevel`, are **rejected** with `422`: the
+> object that has them gets an `unrecognized keys: [...]` error (see
+> [Errors](#errors)).
 
 ```jsonc
 {

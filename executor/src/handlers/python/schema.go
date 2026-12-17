@@ -14,8 +14,9 @@ import (
 // ---------------------------------------------------------------------------
 // Request types
 //
-// The `zog` tags are the JSON keys of the request. The keys of the zog.Shape
-// schemas below are the Go field names with a lower-case first letter.
+// The `zog` tags are the JSON keys of the request (zjson prefers a `json` tag
+// when a field has one, so the two must agree). The keys of the zog.Shape
+// schemas below are the Go field names.
 
 type ExecLimitTime struct {
 	CPU  float64 `zog:"cpu" json:"cpu"`   // CPU time (user + system), seconds
@@ -168,21 +169,21 @@ func limitSchema(what string, df ExecLimit, mx ExecLimit, defaultRlimits bool) *
 	}
 
 	return zog.Struct(zog.Shape{
-		"time": zog.Struct(zog.Shape{
+		"Time": zog.Struct(zog.Shape{
 			"CPU": zog.Float64().
 				Default(df.Time.CPU).
 				GT(0, zog.Message(fmt.Sprintf("%s CPU time limit must be positive", what))).
 				LTE(mx.Time.CPU, zog.Message(fmt.Sprintf("%s CPU time limit must be at most %g", what, mx.Time.CPU))),
-			"wall": zog.Float64().
+			"Wall": zog.Float64().
 				Default(df.Time.Wall).
 				GTE(0, zog.Message(fmt.Sprintf("%s wall-clock time limit must be positive, or zero for automatic", what))).
 				LTE(mx.Time.Wall, zog.Message(fmt.Sprintf("%s wall-clock time limit must be at most %g", what, mx.Time.Wall))),
-		}),
-		"memory":     intField("memory", df.Memory, mx.Memory),
-		"processes":  intField("processes", df.Processes, mx.Processes),
-		"openFiles":  intField("open files", df.OpenFiles, mx.OpenFiles),
-		"outputSize": intField("output size", df.OutputSize, mx.OutputSize),
-	})
+		}).Strict(),
+		"Memory":     intField("memory", df.Memory, mx.Memory),
+		"Processes":  intField("processes", df.Processes, mx.Processes),
+		"OpenFiles":  intField("open files", df.OpenFiles, mx.OpenFiles),
+		"OutputSize": intField("output size", df.OutputSize, mx.OutputSize),
+	}).Strict()
 }
 
 // reservedFileNames can't be used as input file names: in high isolation,
@@ -219,19 +220,19 @@ func validURI(s string) bool {
 // SHA-256 hashes.
 func filesSchema() *zog.SliceSchema {
 	return zog.Slice(zog.Struct(zog.Shape{
-		"path": zog.String().
+		"Path": zog.String().
 			Required(zog.Message("file path is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return validFileName(*v) },
 				zog.Message("file path must be a plain file name (no directories, no ':' or '='), not \"..\", not starting with \"__\" and not one of "+strings.Join(reservedFileNames, ", "))),
-		"sha256": zog.String().
+		"Sha256": zog.String().
 			Required(zog.Message("file sha256 is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return filecache.ValidHash(*v) },
 				zog.Message("file sha256 must be a SHA-256 hash in lower-case hex")),
-		"base64": zog.String(),
+		"Base64": zog.String(),
 		"URI": zog.String().
 			TestFunc(func(v *string, _ zog.Ctx) bool { return validURI(*v) },
 				zog.Message("file uri must be a file://, http:// or https:// URI")),
-	}).TestFunc(
+	}).Strict().TestFunc(
 		func(val any, _ zog.Ctx) bool {
 			f, ok := val.(*ExecFile)
 			return !ok || f.Base64 == "" || f.URI == ""
@@ -267,36 +268,36 @@ func casesSchema(caseSchema *zog.StructSchema) *zog.SliceSchema {
 }
 
 var execStdioSetSchema = zog.Struct(zog.Shape{
-	"isolationLevel": zog.String().Default("medium").OneOf([]string{"medium", "high", "extra_high"}, zog.Message("invalid isolation level")),
-	"limit":          limitSchema("stdio set", Config.Limit.Stdio.Default.Batch, Config.Limit.Stdio.Max.Batch, true),
-	"files":          filesSchema(),
-	"cases": casesSchema(zog.Struct(zog.Shape{
-		"input": zog.String().Default(""),
-		"files": filesSchema(),
-		"limit": limitSchema("stdio case", Config.Limit.Stdio.Default.Isolated, Config.Limit.Stdio.Max.Isolated, false),
-	})),
-})
+	"IsolationLevel": zog.String().Default("medium").OneOf([]string{"medium", "high", "extra_high"}, zog.Message("invalid isolation level")),
+	"Limit":          limitSchema("stdio set", Config.Limit.Stdio.Default.Batch, Config.Limit.Stdio.Max.Batch, true),
+	"Files":          filesSchema(),
+	"Cases": casesSchema(zog.Struct(zog.Shape{
+		"Input": zog.String().Default(""),
+		"Files": filesSchema(),
+		"Limit": limitSchema("stdio case", Config.Limit.Stdio.Default.Isolated, Config.Limit.Stdio.Max.Isolated, false),
+	}).Strict()),
+}).Strict()
 
 var execUnitSetSchema = zog.Struct(zog.Shape{
-	"isolationLevel": zog.String().Default("low").OneOf([]string{"low", "medium", "high", "extra_high"}, zog.Message("invalid isolation level")),
-	"limit":          limitSchema("unit set", Config.Limit.Unit.Default.Batch, Config.Limit.Unit.Max.Batch, true),
-	"files":          filesSchema(),
-	"cases": casesSchema(zog.Struct(zog.Shape{
-		"files": filesSchema(),
-		"script": zog.String().
+	"IsolationLevel": zog.String().Default("low").OneOf([]string{"low", "medium", "high", "extra_high"}, zog.Message("invalid isolation level")),
+	"Limit":          limitSchema("unit set", Config.Limit.Unit.Default.Batch, Config.Limit.Unit.Max.Batch, true),
+	"Files":          filesSchema(),
+	"Cases": casesSchema(zog.Struct(zog.Shape{
+		"Files": filesSchema(),
+		"Script": zog.String().
 			Required(zog.Message("test script is required")).
 			TestFunc(func(v *string, _ zog.Ctx) bool { return strings.TrimSpace(*v) != "" }, zog.Message("test script must not be empty")),
-		"limit": limitSchema("unit case", Config.Limit.Unit.Default.Isolated, Config.Limit.Unit.Max.Isolated, false),
-	})),
-})
+		"Limit": limitSchema("unit case", Config.Limit.Unit.Default.Isolated, Config.Limit.Unit.Max.Isolated, false),
+	}).Strict()),
+}).Strict()
 
 var ExecDataSchema = zog.Struct(zog.Shape{
-	"version":            zog.String().Required(zog.Message("version is required")).OneOf(Config.Versions, zog.Message("unsupported version")),
-	"submission":         zog.String().Required(zog.Message("submission is required")),
-	"coloredDiagnostics": zog.Bool().Default(false),
-	"stdioSets":          zog.Slice(execStdioSetSchema),
-	"unitSets":           zog.Slice(execUnitSetSchema),
-}).TestFunc(
+	"Version":            zog.String().Required(zog.Message("version is required")).OneOf(Config.Versions, zog.Message("unsupported version")),
+	"Submission":         zog.String().Required(zog.Message("submission is required")),
+	"ColoredDiagnostics": zog.Bool().Default(false),
+	"StdioSets":          zog.Slice(execStdioSetSchema),
+	"UnitSets":           zog.Slice(execUnitSetSchema),
+}).Strict().TestFunc(
 	func(val any, _ zog.Ctx) bool {
 		data, ok := val.(*ExecData)
 		return !ok || len(data.StdioSets)+len(data.UnitSets) <= Config.MaxSets

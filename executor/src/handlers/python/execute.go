@@ -120,12 +120,14 @@ func (h *Handler) execute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	input, issue := zjson.Decode(bytes.NewReader(body))
+	if issue != nil {
+		response.Error(w, r, http.StatusBadRequest, fmt.Sprintf("JSON parse error: %s", issue.Err.Error()))
+		return
+	}
 	data := ExecData{}
-	if errs := ExecDataSchema.Parse(zjson.Decode(bytes.NewReader(body)), &data); errs != nil {
-		if errs[0].Code == "invalid_json" {
-			response.Error(w, r, http.StatusBadRequest, fmt.Sprintf("JSON parse error: %s", errs[0].Err.Error()))
-			return
-		}
+	if errs := ExecDataSchema.Parse(input, &data); errs != nil {
+		defer zog.Issues.Collect(errs)
 		response.JSON(w, r, http.StatusUnprocessableEntity, zog.Issues.Treeify(errs))
 		return
 	}
